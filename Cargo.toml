@@ -1,0 +1,11 @@
+[package]
+name = "mcp_server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+serde_json = "1"
+# sengaja TANPA fitur "process": fitur itu menarik signal-hook-registry yang tidak ada di cache.
+# Command std dipakai di dalam spawn_blocking, jadi tidak perlu.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util"] }
