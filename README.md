@@ -2,29 +2,29 @@
 
 Lightweight **hybrid** Rust MCP server and CLI web toolset built on `axum`, `tokio`, `serde_json`, system `curl`, and headless Chrome/Edge via Chrome DevTools Protocol (CDP) — with **zero API keys** and **offline-buildable minimal dependencies**.
 
-## Hybrid Architecture (9 MCP Tools)
+## Hybrid Architecture (7 Token-Frugal MCP Tools)
 
 ### Fast Path (`curl` — low RAM, < 0.5s, token-efficient)
-- **`web_search`** — DuckDuckGo Lite -> DuckDuckGo HTML (isolated per-request cookie jar) -> Bing fallback (with Base64URL destination decoding and ad filtering).
-- **`fetch_url`** — Fetches `http`/`https` pages and converts HTML into clean **Markdown** (headings, lists, code fences, inline code, blockquotes, tables) or plain text, plus up to 25 resolved links and `<form>` metadata.
+- **`web_search`** — DuckDuckGo Lite -> DuckDuckGo HTML (isolated per-request cookie jar) -> Bing fallback (ad filtering & Base64URL decoding).
+- **`fetch_url`** — Fetches `http`/`https` pages as clean **Markdown** or plain text, supports **`start_char` pagination** (`start_char` / `end_char` / `total_chars`), prioritizes main-content links over `<nav>`/`<header>`/`<footer>`, extracts `<form>` metadata, and **auto-renders JS/SPA pages** (`render_js: "auto" | "always" | "never"`) via headless Chrome/Edge when needed.
 - **`fetch_many`** — Fetches up to 6 URLs concurrently in a single call.
 - **`http_request`** — Full HTTP client (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) with custom headers, raw/JSON body, redirect control, response header inspection, and optional cookie sessions.
 
 ### Browser Path (On-demand Headless Chrome / Edge via CDP)
-Built with a pure-Rust RFC 6455 WebSocket + localhost CDP client (`src/browser.rs`, no extra WebSocket crates). Starts lazily on first call and keeps an isolated temporary profile:
+Built with a pure-Rust RFC 6455 WebSocket + localhost CDP client (`src/browser.rs`, no extra WebSocket crates):
 - **`browser_open`** — Navigates with full JavaScript/SPA execution and returns visible text plus up to 50 numbered interactive elements (`id`).
-- **`browser_click`** — Clicks an element by numeric `id` or CSS selector and returns an updated snapshot.
-- **`browser_type`** — Types into inputs/textareas/selects/contentEditable elements (compatible with React/Vue controlled inputs) with optional Enter/submit.
+- **`browser_act`** — Unified interactive action tool (`click`, `type`, `select`, `scroll`, `wait`, `back`, `forward`, `snapshot`, `network`, `close`) — captures XHR/Fetch/Document network traffic (`network`), auto-dismisses JS `alert()`/`confirm()` dialogs, and automatically follows newly opened `target="_blank"` tabs.
 - **`browser_eval`** — Evaluates JavaScript (including `Promise`s) in the active page.
-- **`browser_close`** — Terminates the headless browser process and deletes its temporary profile directory.
+
+*(Legacy aliases `browser_click`, `browser_type`, and `browser_close` remain supported in `tools/call` for backward compatibility.)*
 
 Override the browser executable path anytime with `ANVIL_BROWSER_PATH`.
 
 ## Build & Test
 
 ```powershell
-cargo test --offline
-cargo build --release --offline
+cargo test --offline --locked
+cargo build --release --offline --locked
 ```
 
 *(Omit `--offline` when building without a pre-populated Cargo cache.)*
@@ -57,12 +57,7 @@ Example `mcpServers` config:
 
 ### 3. Direct CLI Mode
 ```powershell
-# Search the web
 .\target\release\mcp_server.exe --search "rust async" --limit 5
-
-# Fetch a URL
 .\target\release\mcp_server.exe --fetch "https://example.com" --max-chars 16000
-
-# Fetch a URL from the first non-empty line of a file
 .\target\release\mcp_server.exe --fetch-file url.txt --max-chars 8000 --no-links
 ```

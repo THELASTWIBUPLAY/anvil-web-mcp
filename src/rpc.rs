@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use crate::{browser, web};
 
 const SERVER_NAME: &str = "anvil-web-tools";
-const SERVER_VERSION: &str = "0.2.0";
+const SERVER_VERSION: &str = "0.3.0";
 /// Versi protokol MCP yang didukung dan diiklankan server ini.
 const PROTOCOL_VERSION: &str = "2024-11-05";
-const SUPPORTED_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+const SUPPORTED_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"];
 
 // kode error JSON-RPC 2.0
 const PARSE_ERROR: i32 = -32700;
@@ -96,7 +96,7 @@ fn handle_initialize(params: &Value) -> Value {
             "tools": { "listChanged": false },
         },
         "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
-        "instructions": "Alat web hybrid: gunakan jalur cepat (web_search, fetch_url dalam Markdown, fetch_many paralel, http_request untuk GET/POST/header/API) untuk sebagian besar tugas; gunakan jalur browser headless Chrome/Edge (browser_open, browser_click, browser_type, browser_eval, browser_close) saat halaman butuh JavaScript/SPA atau interaksi UI.",
+        "instructions": "Alat web hybrid: pakai jalur cepat (web_search, fetch_url ber-pagination & auto-JS, fetch_many paralel, http_request) untuk riset/API; pakai browser_open, browser_act (click/type/select/scroll/wait/back/forward/snapshot/network/close), dan browser_eval untuk interaksi SPA penuh.",
     })
 }
 
@@ -119,131 +119,116 @@ fn reply(id: Option<Value>, result: Result<Value, Value>) -> Value {
     Value::Object(obj)
 }
 
-// ---------------------------------------------------------------- definisi alat
+// ---------------------------------------------------------------- definisi 7 alat ringkas
 
 fn tools_list() -> Value {
     json!({
         "tools": [
             {
                 "name": "web_search",
-                "description": "Cari di web lewat DuckDuckGo (cadangan: Bing). Mengembalikan judul, URL, dan cuplikan tiap hasil. Pakai ini untuk menemukan sumber, lalu fetch_url atau fetch_many untuk membaca isinya.",
+                "description": "Cari di web (DuckDuckGo Lite/HTML, cadangan Bing). Mengembalikan judul, URL, dan cuplikan.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Kata kunci pencarian." },
-                        "limit": { "type": "integer", "description": "Jumlah hasil maksimum (1-20, bawaan 8)." }
+                        "limit": { "type": "integer", "description": "Maks hasil (1-20, bawaan 8)." }
                     },
                     "required": ["query"]
                 }
             },
             {
                 "name": "fetch_url",
-                "description": "Ambil satu URL (http/https) lewat jalur cepat curl dan ubah HTML menjadi Markdown bersih (atau teks biasa), beserta daftar tautan & formulir halaman.",
+                "description": "Ambil URL (http/https) jadi Markdown bersih beserta tautan & form. Mendukung pagination (start_char) dan auto-render JS bila halaman SPA kosong.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string", "description": "URL http/https yang mau dibaca." },
-                        "max_chars": { "type": "integer", "description": "Batas panjang teks (500-200000, bawaan 16000)." },
-                        "include_links": { "type": "boolean", "description": "Sertakan daftar tautan & form HTML (bawaan true)." },
-                        "format": { "type": "string", "description": "Format keluaran HTML: 'markdown' (bawaan) atau 'text'." }
+                        "url": { "type": "string", "description": "URL http/https." },
+                        "start_char": { "type": "integer", "description": "Offset karakter awal untuk baca halaman terpotong (bawaan 0)." },
+                        "max_chars": { "type": "integer", "description": "Batas teks per bagian (500-200000, bawaan 16000)." },
+                        "include_links": { "type": "boolean", "description": "Sertakan tautan & form (bawaan true)." },
+                        "format": { "type": "string", "description": "'markdown' (bawaan) atau 'text'." },
+                        "render_js": { "type": "string", "description": "Render lewat Chrome headless: 'auto' (bawaan), 'always', atau 'never'." }
                     },
                     "required": ["url"]
                 }
             },
             {
                 "name": "fetch_many",
-                "description": "Ambil hingga 6 URL secara paralel dan kembalikan Markdown ringkas untuk tiap halaman dalam satu panggilan.",
+                "description": "Ambil hingga 6 URL secara paralel dan kembalikan Markdown ringkas per URL.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "urls": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Daftar URL http/https (maks 6)."
+                            "description": "Daftar URL (maks 6)."
                         },
-                        "max_chars_per_url": { "type": "integer", "description": "Batas teks per URL (500-50000, bawaan 3500)." },
-                        "include_links": { "type": "boolean", "description": "Sertakan tautan per halaman (bawaan false)." }
+                        "max_chars_per_url": { "type": "integer", "description": "Batas teks per URL (bawaan 3500)." },
+                        "include_links": { "type": "boolean", "description": "Sertakan tautan (bawaan false)." }
                     },
                     "required": ["urls"]
                 }
             },
             {
                 "name": "http_request",
-                "description": "Kirim permintaan HTTP lengkap (GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS) dengan custom header, body/JSON, opsi redirect, dan cookie session; mengembalikan status HTTP, header respons, dan body mentah.",
+                "description": "Kirim HTTP request penuh (GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS) dengan header, body/JSON, redirect, cookie session, dan response headers.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string", "description": "URL tujuan http/https." },
+                        "url": { "type": "string", "description": "URL http/https." },
                         "method": { "type": "string", "description": "Metode HTTP (bawaan GET)." },
-                        "headers": { "type": "object", "description": "Peta header tambahan, mis. {\"Authorization\": \"Bearer ...\"}." },
-                        "body": { "type": "string", "description": "Body mentah untuk POST/PUT/PATCH." },
-                        "json": { "description": "Objek/nilai JSON untuk dikirim sebagai body (otomatis set Content-Type: application/json)." },
-                        "follow_redirects": { "type": "boolean", "description": "Ikuti redirect 3xx (bawaan true)." },
-                        "max_chars": { "type": "integer", "description": "Batas panjang body respons (500-200000, bawaan 12000)." },
-                        "session": { "type": "string", "description": "Nama sesi cookie opsional untuk menyimpan/mengirim cookie antar panggilan." }
+                        "headers": { "type": "object", "description": "Header tambahan." },
+                        "body": { "type": "string", "description": "Body mentah." },
+                        "json": { "description": "Body JSON (otomatis set Content-Type)." },
+                        "follow_redirects": { "type": "boolean", "description": "Ikuti redirect (bawaan true)." },
+                        "max_chars": { "type": "integer", "description": "Batas body respons (bawaan 12000)." },
+                        "session": { "type": "string", "description": "Nama sesi cookie opsional." }
                     },
                     "required": ["url"]
                 }
             },
             {
                 "name": "browser_open",
-                "description": "Buka URL di browser headless Chrome/Edge nyata (menjalankan JavaScript/SPA) lalu kembalikan teks terlihat dan daftar elemen interaktif bernomor (`id`).",
+                "description": "Buka URL di Chrome/Edge headless nyata (JS/SPA aktif), kembalikan teks & daftar elemen interaktif bernomor (`id`).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string", "description": "URL http/https yang akan dibuka di browser." },
-                        "wait_ms": { "type": "integer", "description": "Waktu tunggu tambahan setelah load untuk hidrasi JS (0-10000 ms, bawaan 800)." },
-                        "max_chars": { "type": "integer", "description": "Batas panjang teks halaman (500-100000, bawaan 12000)." }
+                        "url": { "type": "string", "description": "URL http/https." },
+                        "wait_ms": { "type": "integer", "description": "Tunggu hidrasi JS (0-10000 ms, bawaan 800)." },
+                        "max_chars": { "type": "integer", "description": "Batas teks snapshot (bawaan 12000)." }
                     },
                     "required": ["url"]
                 }
             },
             {
-                "name": "browser_click",
-                "description": "Klik elemen di browser aktif berdasarkan nomor `id` dari daftar `elements` (mis. \"3\") atau CSS selector, lalu kembalikan snapshot halaman terbaru.",
+                "name": "browser_act",
+                "description": "Aksi pada sesi browser aktif: click, type, select, scroll, wait, back, forward, snapshot, network (log XHR/fetch), atau close.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "target": { "type": "string", "description": "Nomor id elemen dari snapshot (mis. \"3\") atau CSS selector." },
-                        "wait_ms": { "type": "integer", "description": "Waktu tunggu setelah klik (0-10000 ms, bawaan 800)." },
-                        "max_chars": { "type": "integer", "description": "Batas panjang teks halaman (500-100000, bawaan 12000)." }
+                        "action": { "type": "string", "description": "'click'|'type'|'select'|'scroll'|'wait'|'back'|'forward'|'snapshot'|'network'|'close'." },
+                        "target": { "type": "string", "description": "Nomor id elemen (mis. \"3\") atau CSS selector (untuk click/type/select/wait)." },
+                        "text": { "type": "string", "description": "Teks input (untuk type) atau value/label option (untuk select)." },
+                        "direction": { "type": "string", "description": "Arah scroll: 'down'|'up'|'top'|'bottom' atau angka piksel." },
+                        "submit": { "type": "boolean", "description": "Tekan Enter/submit sesudah type (bawaan false)." },
+                        "clear": { "type": "boolean", "description": "Kosongkan input sebelum type (bawaan true)." },
+                        "wait_ms": { "type": "integer", "description": "Waktu tunggu ms (0-10000)." },
+                        "start_char": { "type": "integer", "description": "Offset teks untuk snapshot halaman panjang." },
+                        "max_chars": { "type": "integer", "description": "Batas teks snapshot (bawaan 12000)." }
                     },
-                    "required": ["target"]
-                }
-            },
-            {
-                "name": "browser_type",
-                "description": "Isi teks ke input/textarea/select pada halaman browser aktif berdasarkan nomor `id` atau CSS selector.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string", "description": "Nomor id elemen atau CSS selector." },
-                        "text": { "type": "string", "description": "Teks yang akan diketikkan." },
-                        "submit": { "type": "boolean", "description": "Tekan Enter / submit form setelah mengetik (bawaan false)." },
-                        "clear": { "type": "boolean", "description": "Kosongkan isi lama sebelum mengetik (bawaan true)." },
-                        "max_chars": { "type": "integer", "description": "Batas panjang teks halaman (500-100000, bawaan 12000)." }
-                    },
-                    "required": ["target", "text"]
+                    "required": ["action"]
                 }
             },
             {
                 "name": "browser_eval",
-                "description": "Jalankan ekspresi atau fungsi JavaScript di halaman browser yang sedang terbuka dan kembalikan nilainya.",
+                "description": "Evaluasi ekspresi/fungsi JavaScript (mendukung Promise) di halaman browser aktif.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "script": { "type": "string", "description": "Kode JavaScript yang dievaluasi (mendukung Promise)." },
-                        "max_chars": { "type": "integer", "description": "Batas panjang output JSON (500-100000, bawaan 12000)." }
+                        "script": { "type": "string", "description": "Kode JS yang dijalankan." },
+                        "max_chars": { "type": "integer", "description": "Batas output JSON (bawaan 12000)." }
                     },
                     "required": ["script"]
-                }
-            },
-            {
-                "name": "browser_close",
-                "description": "Tutup sesi browser headless dan bebaskan RAM serta profil sementaranya.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {}
                 }
             }
         ]
@@ -269,6 +254,26 @@ fn opt_bool(args: &Value, key: &str) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+fn parse_render_js(args: &Value) -> web::RenderJsMode {
+    match args.get("render_js") {
+        Some(Value::Bool(true)) => web::RenderJsMode::Always,
+        Some(Value::Bool(false)) => web::RenderJsMode::Never,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "always" | "true" | "1" => web::RenderJsMode::Always,
+            "never" | "false" | "0" => web::RenderJsMode::Never,
+            _ => web::RenderJsMode::Auto,
+        },
+        _ => web::RenderJsMode::Auto,
+    }
+}
+
+fn opt_target_str(args: &Value) -> Option<String> {
+    args.get("target")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| opt_i64(args, "target").map(|n| n.to_string()))
 }
 
 async fn handle_tool_call(params: &Value) -> Result<Value, Value> {
@@ -300,6 +305,9 @@ async fn handle_tool_call(params: &Value) -> Result<Value, Value> {
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err_obj(INVALID_PARAMS, "arguments.url tidak ada"))?;
+            let start_char = opt_i64(&args, "start_char")
+                .map(|v| v.max(0) as usize)
+                .unwrap_or(0);
             let max_chars = opt_i64(&args, "max_chars").map(|v| v.clamp(500, 200_000) as usize);
             let include_links = opt_bool(&args, "include_links").unwrap_or(true);
             let as_markdown = args
@@ -307,7 +315,10 @@ async fn handle_tool_call(params: &Value) -> Result<Value, Value> {
                 .and_then(Value::as_str)
                 .map(|f| !f.eq_ignore_ascii_case("text"))
                 .unwrap_or(true);
-            match web::fetch_url_with_format(url, max_chars, include_links, as_markdown).await {
+            let render_js = parse_render_js(&args);
+            match web::fetch_url_opts(url, start_char, max_chars, include_links, as_markdown, render_js)
+                .await
+            {
                 Ok(v) => Ok(tool_text(&v.to_string())),
                 Err(e) => Err(e),
             }
@@ -396,12 +407,45 @@ async fn handle_tool_call(params: &Value) -> Result<Value, Value> {
                 Err(e) => Err(e),
             }
         }
-        "browser_click" => {
-            let target = args
-                .get("target")
+        "browser_act" => {
+            let action = args
+                .get("action")
                 .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| opt_i64(&args, "target").map(|n| n.to_string()))
+                .ok_or_else(|| err_obj(INVALID_PARAMS, "arguments.action tidak ada"))?
+                .to_string();
+            let target = opt_target_str(&args);
+            let text = args.get("text").and_then(Value::as_str).map(str::to_string);
+            let direction = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let submit = opt_bool(&args, "submit").unwrap_or(false);
+            let clear = opt_bool(&args, "clear").unwrap_or(true);
+            let wait_ms = opt_i64(&args, "wait_ms").map(|v| v.clamp(0, 10_000) as u64);
+            let start_char = opt_i64(&args, "start_char")
+                .map(|v| v.max(0) as usize)
+                .unwrap_or(0);
+            let max_chars = opt_i64(&args, "max_chars").map(|v| v.clamp(500, 100_000) as usize);
+            match browser::browser_act(browser::BrowserActArgs {
+                action,
+                target,
+                text,
+                direction,
+                submit,
+                clear,
+                wait_ms,
+                start_char,
+                max_chars,
+            })
+            .await
+            {
+                Ok(v) => Ok(tool_text(&v.to_string())),
+                Err(e) => Err(e),
+            }
+        }
+        // Alias kompatibilitas bila pemanggil memakai nama v0.2.0
+        "browser_click" => {
+            let target = opt_target_str(&args)
                 .ok_or_else(|| err_obj(INVALID_PARAMS, "arguments.target tidak ada"))?;
             let wait_ms = opt_i64(&args, "wait_ms").map(|v| v.clamp(0, 10_000) as u64);
             let max_chars = opt_i64(&args, "max_chars").map(|v| v.clamp(500, 100_000) as usize);
@@ -411,11 +455,7 @@ async fn handle_tool_call(params: &Value) -> Result<Value, Value> {
             }
         }
         "browser_type" => {
-            let target = args
-                .get("target")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| opt_i64(&args, "target").map(|n| n.to_string()))
+            let target = opt_target_str(&args)
                 .ok_or_else(|| err_obj(INVALID_PARAMS, "arguments.target tidak ada"))?;
             let text = args
                 .get("text")
@@ -429,6 +469,10 @@ async fn handle_tool_call(params: &Value) -> Result<Value, Value> {
                 Err(e) => Err(e),
             }
         }
+        "browser_close" => match browser::browser_close().await {
+            Ok(v) => Ok(tool_text(&v.to_string())),
+            Err(e) => Err(e),
+        },
         "browser_eval" => {
             let script = args
                 .get("script")
@@ -439,10 +483,6 @@ async fn handle_tool_call(params: &Value) -> Result<Value, Value> {
                 Ok(v) => Ok(tool_text(&v.to_string())),
                 Err(e) => Err(e),
             }
-        }
-        "browser_close" => match browser::browser_close().await {
-            Ok(v) => Ok(tool_text(&v.to_string())),
-            Err(e) => Err(e),
         }
         other => {
             return Err(err_obj(
@@ -510,11 +550,12 @@ mod tests {
     #[tokio::test]
     async fn initialize_dan_list_sesuai_skema_mcp() {
         let (_, init) = handle_body(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}"#,
         )
         .await;
         let init = init.unwrap();
-        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init["result"]["protocolVersion"], "2026-07-28");
+        assert_eq!(init["result"]["serverInfo"]["version"], "0.3.0");
 
         let (_, res) = handle_body(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#).await;
         assert_eq!(res.unwrap()["result"]["resources"], json!([]));
@@ -540,7 +581,6 @@ mod tests {
 
     #[tokio::test]
     async fn parameter_negatif_tidak_wrap_jadi_maksimum() {
-        // query kosong memicu error alat sesudah limit di-clamp (dipastikan tidak panic)
         let (_, resp) = handle_body(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web_search","arguments":{"query":"   ","limit":-5}}}"#,
         )
@@ -551,22 +591,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_berisi_semua_alat_hybrid() {
+    async fn tools_list_berisi_tujuh_alat_hemat_token() {
         let (_, resp) = handle_body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
         let tools = resp.unwrap()["result"]["tools"].as_array().unwrap().clone();
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        for expected in [
-            "web_search",
-            "fetch_url",
-            "fetch_many",
-            "http_request",
-            "browser_open",
-            "browser_click",
-            "browser_type",
-            "browser_eval",
-            "browser_close",
-        ] {
-            assert!(names.contains(&expected), "alat '{expected}' tidak ada");
-        }
+        assert_eq!(
+            names,
+            vec![
+                "web_search",
+                "fetch_url",
+                "fetch_many",
+                "http_request",
+                "browser_open",
+                "browser_act",
+                "browser_eval",
+            ]
+        );
     }
 }

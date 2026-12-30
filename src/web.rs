@@ -382,19 +382,28 @@ fn search_json(
 
 // ---------------------------------------------------------------- tool 2: fetch_url
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RenderJsMode {
+    Auto,
+    Always,
+    Never,
+}
+
 pub async fn fetch_url(
     url: &str,
     max_chars: Option<usize>,
     include_links: bool,
 ) -> Result<serde_json::Value, String> {
-    fetch_url_with_format(url, max_chars, include_links, true).await
+    fetch_url_opts(url, 0, max_chars, include_links, true, RenderJsMode::Auto).await
 }
 
-pub async fn fetch_url_with_format(
+pub async fn fetch_url_opts(
     url: &str,
+    start_char: usize,
     max_chars: Option<usize>,
     include_links: bool,
     as_markdown: bool,
+    render_js: RenderJsMode,
 ) -> Result<serde_json::Value, String> {
     let target = normalize_url(url)?;
     let max_chars = max_chars.unwrap_or(MAX_TEXT_CHARS).clamp(500, 200_000);
@@ -468,7 +477,7 @@ pub async fn fetch_url_with_format(
             || trimmed_lower.starts_with("<html")
             || trimmed_lower.starts_with('<'));
 
-    let (title, raw_text, links, forms) = if is_html {
+    let (mut title, mut raw_text, mut links, mut forms) = if is_html {
         let title = extract_tag_text(&raw.body, "title");
         let text = if as_markdown {
             html_to_markdown(&raw.body)
@@ -495,26 +504,77 @@ pub async fn fetch_url_with_format(
         )
     };
 
-    let total_chars = raw_text.chars().count();
-    let truncated = total_chars > max_chars;
-    let text = if raw_text.is_empty() {
-        "(halaman tidak menghasilkan teks apa pun setelah tag HTML dibuang)".to_string()
-    } else if truncated {
-        let cut: String = raw_text.chars().take(max_chars).collect();
-        format!("{cut}\n\n[... terpotong pada {max_chars} karakter dari {total_chars} ...]")
-    } else {
-        raw_text
-    };
+    let mut rendered_with_browser = false;
+    let mut js_required = false;
+    let mut final_url = effective_url.clone();
+
+    if is_html {
+        let spa_detected = looks_like_spa_shell(&raw.body, &raw_text);
+        let should_render = match render_js {
+            RenderJsMode::Always => true,
+            RenderJsMode::Auto => spa_detected,
+            RenderJsMode::Never => false,
+        };
+        if should_render {
+            match crate::browser::oneshot_render(&effective_url, 900).await {
+                Ok(rendered) => {
+                    rendered_with_browser = true;
+                    if !rendered.url.is_empty() {
+                        final_url = rendered.url;
+                    }
+                    if !rendered.title.is_empty() {
+                        title = rendered.title;
+                    }
+                    let converted = if as_markdown {
+                        html_to_markdown(&rendered.html)
+                    } else {
+                        html_to_text(&rendered.html)
+                    };
+                    raw_text = if converted.chars().count() >= rendered.inner_text.chars().count() / 2
+                        && !converted.is_empty()
+                    {
+                        converted
+                    } else {
+                        rendered.inner_text
+                    };
+                    if include_links {
+                        links = extract_links(&rendered.html, &final_url, MAX_LINKS);
+                        forms = extract_forms(&rendered.html, &final_url, MAX_FORMS);
+                    }
+                }
+                Err(_) if spa_detected => {
+                    js_required = true;
+                }
+                Err(e) => {
+                    return Err(format!("render_js gagal: {e}"));
+                }
+            }
+        } else if spa_detected {
+            js_required = true;
+        }
+    }
+
+    let (text, actual_start, end_char, total_chars, truncated) =
+        slice_paginated_text(&raw_text, start_char, max_chars);
 
     let mut out = serde_json::json!({
         "url": target,
-        "final_url": effective_url,
+        "final_url": final_url,
         "http_status": status,
         "content_type": raw.ctype,
         "title": title,
         "text": text,
+        "start_char": actual_start,
+        "end_char": end_char,
+        "total_chars": total_chars,
         "truncated": truncated,
     });
+    if rendered_with_browser {
+        out["rendered_with"] = serde_json::json!("browser");
+    }
+    if js_required {
+        out["js_required"] = serde_json::json!(true);
+    }
     if !links.is_empty() {
         out["links"] = serde_json::Value::Array(links);
     }
@@ -522,6 +582,65 @@ pub async fn fetch_url_with_format(
         out["forms"] = serde_json::Value::Array(forms);
     }
     Ok(out)
+}
+
+fn slice_paginated_text(
+    raw_text: &str,
+    start_char: usize,
+    max_chars: usize,
+) -> (String, usize, usize, usize, bool) {
+    let total_chars = raw_text.chars().count();
+    if total_chars == 0 {
+        return (
+            "(halaman tidak menghasilkan teks apa pun setelah tag HTML dibuang)".to_string(),
+            0,
+            0,
+            0,
+            false,
+        );
+    }
+    if start_char >= total_chars {
+        return (
+            format!("(sudah mencapai akhir teks, total {total_chars} karakter)"),
+            total_chars,
+            total_chars,
+            total_chars,
+            false,
+        );
+    }
+    let slice: String = raw_text.chars().skip(start_char).take(max_chars).collect();
+    let taken = slice.chars().count();
+    let end_char = start_char + taken;
+    let truncated = end_char < total_chars;
+    let text = if truncated {
+        format!(
+            "{slice}\n\n[... menampilkan karakter {start_char}..{end_char} dari {total_chars}; gunakan start_char={end_char} untuk lanjut ...]"
+        )
+    } else {
+        slice
+    };
+    (text, start_char, end_char, total_chars, truncated)
+}
+
+fn looks_like_spa_shell(html: &str, extracted_text: &str) -> bool {
+    if extracted_text.chars().count() >= 350 {
+        return false;
+    }
+    let lower = html.to_ascii_lowercase();
+    let has_js_msg = lower.contains("enable javascript")
+        || lower.contains("javascript is required")
+        || lower.contains("javascript to run this app")
+        || lower.contains("turn on javascript");
+    let has_spa_root = lower.contains("id=\"root\"")
+        || lower.contains("id='root'")
+        || lower.contains("id=\"app\"")
+        || lower.contains("id='app'")
+        || lower.contains("id=\"__next\"")
+        || lower.contains("__next_data__")
+        || lower.contains("id=\"__nuxt\"")
+        || lower.contains("data-reactroot");
+    let has_script = lower.contains("<script");
+    has_js_msg || (has_spa_root && has_script && extracted_text.chars().count() < 200)
 }
 
 // ---------------------------------------------------------------- tool 3: fetch_many
@@ -542,7 +661,8 @@ pub async fn fetch_many(
         handles.push((
             u.clone(),
             tokio::spawn(async move {
-                fetch_url_with_format(&u, Some(per_url_max), include_links, true).await
+                fetch_url_opts(&u, 0, Some(per_url_max), include_links, true, RenderJsMode::Never)
+                    .await
             }),
         ));
     }
@@ -1474,13 +1594,17 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- ekstraksi tautan & resolusi URL
 
+/// Ekstrak tautan unik dan resolve ke URL absolut; prioritaskan tautan dari konten utama
+/// sebelum tautan di dalam <nav>/<header>/<footer>.
 fn extract_links(html: &str, base_url: &str, max_links: usize) -> Vec<serde_json::Value> {
     let lower = html.to_ascii_lowercase();
-    let mut links = Vec::new();
+    let mut main_links = Vec::new();
+    let mut chrome_links = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    let mut chrome_depth: usize = 0;
     let mut pos = 0usize;
 
-    while links.len() < max_links {
+    while main_links.len() < max_links {
         let Some(rel) = lower[pos..].find('<') else {
             break;
         };
@@ -1493,6 +1617,28 @@ fn extract_links(html: &str, base_url: &str, max_links: usize) -> Vec<serde_json
             };
             if let Some(tag) = parse_tag(html, i) {
                 pos = find_rawtext_close(html, tag.end, tag_name).unwrap_or(html.len());
+                continue;
+            }
+        }
+        if is_tag_match(&lower, i, "nav")
+            || is_tag_match(&lower, i, "header")
+            || is_tag_match(&lower, i, "footer")
+        {
+            if let Some(tag) = parse_tag(html, i) {
+                if !tag.close {
+                    chrome_depth += 1;
+                }
+                pos = tag.end;
+                continue;
+            }
+        }
+        if lower[i..].starts_with("</nav")
+            || lower[i..].starts_with("</header")
+            || lower[i..].starts_with("</footer")
+        {
+            if let Some(tag) = parse_tag(html, i) {
+                chrome_depth = chrome_depth.saturating_sub(1);
+                pos = tag.end;
                 continue;
             }
         }
@@ -1532,13 +1678,24 @@ fn extract_links(html: &str, base_url: &str, max_links: usize) -> Vec<serde_json
             continue;
         }
         seen.push(resolved.clone());
-        links.push(serde_json::json!({
+        let obj = serde_json::json!({
             "text": truncate_with_ellipsis(&label, 120),
             "url": resolved,
-        }));
+        });
+        if chrome_depth == 0 {
+            main_links.push(obj);
+        } else if chrome_links.len() < max_links {
+            chrome_links.push(obj);
+        }
     }
 
-    links
+    for link in chrome_links {
+        if main_links.len() >= max_links {
+            break;
+        }
+        main_links.push(link);
+    }
+    main_links
 }
 
 fn extract_forms(html: &str, base_url: &str, max_forms: usize) -> Vec<serde_json::Value> {
@@ -2190,5 +2347,28 @@ mod tests {
         let hdrs = parse_http_headers(raw);
         assert_eq!(hdrs["content-type"], "application/json");
         assert_eq!(hdrs["set-cookie"], serde_json::json!(["a=1", "b=2"]));
+    }
+
+    #[test]
+    fn pagination_dan_deteksi_spa_serta_prioritas_links() {
+        let (p1, s1, e1, tot1, t1) = slice_paginated_text("abcdefghij", 0, 4);
+        assert_eq!((s1, e1, tot1, t1), (0, 4, 10, true));
+        assert!(p1.starts_with("abcd") && p1.contains("start_char=4"));
+
+        let (p2, s2, e2, tot2, t2) = slice_paginated_text("abcdefghij", 4, 10);
+        assert_eq!((p2.as_str(), s2, e2, tot2, t2), ("efghij", 4, 10, 10, false));
+
+        let (p3, s3, e3, _, t3) = slice_paginated_text("abcdefghij", 99, 5);
+        assert_eq!((s3, e3, t3), (10, 10, false));
+        assert!(p3.contains("akhir teks"));
+
+        let spa = "<html><body><div id=\"root\"></div><script src=\"app.js\"></script></body></html>";
+        assert!(looks_like_spa_shell(spa, ""));
+        assert!(!looks_like_spa_shell("<p>artikel</p>", &"a".repeat(400)));
+
+        let nav_heavy = "<header><nav><a href=\"/n1\">Nav1</a><a href=\"/n2\">Nav2</a></nav></header><main><a href=\"/artikel\">Artikel Utama</a></main>";
+        let links = extract_links(nav_heavy, "https://site.test/", 2);
+        assert_eq!(links[0]["url"], "https://site.test/artikel");
+        assert_eq!(links[1]["url"], "https://site.test/n1");
     }
 }

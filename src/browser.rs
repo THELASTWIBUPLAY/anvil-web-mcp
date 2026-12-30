@@ -1,10 +1,14 @@
 //! Kontrol browser headless (Chrome / Edge) lewat Chrome DevTools Protocol (CDP)
-//! tanpa dependensi eksternal (implementasi HTTP localhost + WebSocket RFC 6455 murni di atas tokio).
+//! tanpa dependensi eksternal (HTTP localhost + WebSocket RFC 6455 murni di atas tokio).
+//! Mendukung: navigasi SPA, aksi interaktif (click/type/select/scroll/wait/back/forward),
+//! auto-dismiss dialog JS, deteksi tab baru (target=_blank), network XHR/fetch sniffer,
+//! dan oneshot render untuk fallback otomatis fetch_url.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -16,6 +20,7 @@ use crate::web::normalize_url;
 
 const DEFAULT_BROWSER_CHARS: usize = 12_000;
 const MAX_ELEMENTS: usize = 50;
+const MAX_NET_LOG: usize = 60;
 const CDP_TIMEOUT: Duration = Duration::from_secs(25);
 
 static PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -25,12 +30,33 @@ fn session_lock() -> &'static Mutex<Option<BrowserSession>> {
     BROWSER.get_or_init(|| Mutex::new(None))
 }
 
+#[derive(Clone, Debug)]
+struct NetEntry {
+    request_id: String,
+    method: String,
+    url: String,
+    resource_type: String,
+    status: Option<u16>,
+    mime_type: Option<String>,
+}
+
+pub struct RenderedPage {
+    pub url: String,
+    pub title: String,
+    pub html: String,
+    pub inner_text: String,
+}
+
 struct BrowserSession {
     child: Child,
     profile_dir: PathBuf,
+    debug_port: u16,
+    known_target_ids: Vec<String>,
     ws: WsClient,
     next_id: u64,
     browser_name: String,
+    net_log: VecDeque<NetEntry>,
+    last_dialog: Option<String>,
 }
 
 impl Drop for BrowserSession {
@@ -44,6 +70,55 @@ impl Drop for BrowserSession {
             std::thread::sleep(Duration::from_millis(60));
         }
     }
+}
+
+// ---------------------------------------------------------------- oneshot render untuk fetch_url
+
+pub async fn oneshot_render(url: &str, wait_ms: u64) -> Result<RenderedPage, String> {
+    let target = normalize_url(url)?;
+    let mut session = launch_new_session().await?;
+
+    let nav = session.cdp("Page.navigate", json!({ "url": target })).await?;
+    if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
+        if !err.is_empty() {
+            return Err(format!("navigasi gagal ({err})"));
+        }
+    }
+    wait_for_ready(&mut session, wait_ms.min(10_000)).await?;
+
+    let val = eval_json(
+        &mut session,
+        r#"(() => ({
+            url: location.href || "",
+            title: document.title || "",
+            html: document.documentElement ? document.documentElement.outerHTML : "",
+            inner_text: ((document.body ? document.body.innerText : "") || "")
+                .split("\n")
+                .map(l => l.replace(/\s+/g, " ").trim())
+                .filter(l => l.length > 0)
+                .join("\n"),
+        }))()"#,
+    )
+    .await?;
+
+    Ok(RenderedPage {
+        url: val.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+        title: val
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        html: val
+            .get("html")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        inner_text: val
+            .get("inner_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
 }
 
 // ---------------------------------------------------------------- publik API alat browser
@@ -60,10 +135,10 @@ pub async fn browser_open(
     let mut guard = session_lock().lock().await;
     ensure_session(&mut guard).await?;
     let sess = guard.as_mut().unwrap();
+    sess.net_log.clear();
+    sess.last_dialog = None;
 
-    let nav = sess
-        .cdp("Page.navigate", json!({ "url": target }))
-        .await?;
+    let nav = sess.cdp("Page.navigate", json!({ "url": target })).await?;
     if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
         if !err.is_empty() {
             return Err(format!("navigasi gagal ({err}) untuk {target}"));
@@ -71,9 +146,138 @@ pub async fn browser_open(
     }
 
     wait_for_ready(sess, wait_ms).await?;
-    let mut snap = capture_snapshot(sess, max_chars).await?;
+    let mut snap = capture_snapshot(sess, 0, max_chars).await?;
     snap["browser"] = Value::String(sess.browser_name.clone());
     Ok(snap)
+}
+
+pub struct BrowserActArgs {
+    pub action: String,
+    pub target: Option<String>,
+    pub text: Option<String>,
+    pub direction: Option<String>,
+    pub submit: bool,
+    pub clear: bool,
+    pub wait_ms: Option<u64>,
+    pub start_char: usize,
+    pub max_chars: Option<usize>,
+}
+
+pub async fn browser_act(args: BrowserActArgs) -> Result<Value, String> {
+    let action = args.action.trim().to_ascii_lowercase();
+    if action == "close" {
+        return browser_close().await;
+    }
+
+    let max_chars = args
+        .max_chars
+        .unwrap_or(DEFAULT_BROWSER_CHARS)
+        .clamp(500, 100_000);
+
+    let mut guard = session_lock().lock().await;
+    let sess = guard
+        .as_mut()
+        .ok_or_else(|| "browser belum dibuka; panggil browser_open dulu".to_string())?;
+    if !sess.is_alive() {
+        *guard = None;
+        return Err("proses browser sudah berhenti; panggil browser_open lagi".into());
+    }
+
+    match action.as_str() {
+        "click" => {
+            let target = args
+                .target
+                .as_deref()
+                .ok_or_else(|| "parameter 'target' wajib diisi untuk action='click'".to_string())?;
+            let wait_ms = args.wait_ms.unwrap_or(800).min(10_000);
+            do_click(sess, target, wait_ms).await?;
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
+        "type" => {
+            let target = args
+                .target
+                .as_deref()
+                .ok_or_else(|| "parameter 'target' wajib diisi untuk action='type'".to_string())?;
+            let text = args
+                .text
+                .as_deref()
+                .ok_or_else(|| "parameter 'text' wajib diisi untuk action='type'".to_string())?;
+            do_type(sess, target, text, args.submit, args.clear, args.wait_ms).await?;
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
+        "select" => {
+            let target = args
+                .target
+                .as_deref()
+                .ok_or_else(|| "parameter 'target' wajib diisi untuk action='select'".to_string())?;
+            let val = args
+                .text
+                .as_deref()
+                .ok_or_else(|| "parameter 'text' (nilai/label option) wajib diisi untuk action='select'".to_string())?;
+            do_select(sess, target, val).await?;
+            let wait_ms = args.wait_ms.unwrap_or(400).min(10_000);
+            wait_for_ready(sess, wait_ms).await?;
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
+        "scroll" => {
+            let dir = args
+                .direction
+                .as_deref()
+                .or(args.text.as_deref())
+                .unwrap_or("down");
+            do_scroll(sess, dir).await?;
+            let wait_ms = args.wait_ms.unwrap_or(350).min(10_000);
+            if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
+        "wait" => {
+            let wait_ms = args
+                .wait_ms
+                .unwrap_or_else(|| if args.target.is_some() { 5_000 } else { 1_500 })
+                .min(10_000);
+            if let Some(ref target) = args.target {
+                wait_for_selector(sess, target, wait_ms).await?;
+            } else if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
+        "back" | "forward" => {
+            do_history_nav(sess, action == "forward").await?;
+            let wait_ms = args.wait_ms.unwrap_or(600).min(10_000);
+            wait_for_ready(sess, wait_ms).await?;
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
+        "snapshot" => {
+            sess.drain_events().await;
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
+        "network" => {
+            sess.drain_events().await;
+            let entries: Vec<Value> = sess
+                .net_log
+                .iter()
+                .map(|e| {
+                    json!({
+                        "method": e.method,
+                        "url": e.url,
+                        "type": e.resource_type,
+                        "status": e.status,
+                        "mime_type": e.mime_type,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "count": entries.len(),
+                "requests": entries,
+            }))
+        }
+        other => Err(format!(
+            "action '{other}' tidak dikenal (pakai click, type, select, scroll, wait, back, forward, snapshot, network, atau close)"
+        )),
+    }
 }
 
 pub async fn browser_click(
@@ -81,8 +285,45 @@ pub async fn browser_click(
     wait_ms: Option<u64>,
     max_chars: Option<usize>,
 ) -> Result<Value, String> {
-    let selector = resolve_target_selector(target)?;
-    let wait_ms = wait_ms.unwrap_or(800).min(10_000);
+    browser_act(BrowserActArgs {
+        action: "click".into(),
+        target: Some(target.into()),
+        text: None,
+        direction: None,
+        submit: false,
+        clear: true,
+        wait_ms,
+        start_char: 0,
+        max_chars,
+    })
+    .await
+}
+
+pub async fn browser_type(
+    target: &str,
+    text: &str,
+    submit: bool,
+    clear: bool,
+    max_chars: Option<usize>,
+) -> Result<Value, String> {
+    browser_act(BrowserActArgs {
+        action: "type".into(),
+        target: Some(target.into()),
+        text: Some(text.into()),
+        direction: None,
+        submit,
+        clear,
+        wait_ms: None,
+        start_char: 0,
+        max_chars,
+    })
+    .await
+}
+
+pub async fn browser_eval(script: &str, max_chars: Option<usize>) -> Result<Value, String> {
+    if script.trim().is_empty() {
+        return Err("parameter 'script' kosong".into());
+    }
     let max_chars = max_chars.unwrap_or(DEFAULT_BROWSER_CHARS).clamp(500, 100_000);
 
     let mut guard = session_lock().lock().await;
@@ -94,6 +335,32 @@ pub async fn browser_click(
         return Err("proses browser sudah berhenti; panggil browser_open lagi".into());
     }
 
+    let val = eval_json(sess, script).await?;
+    let serialized = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+    if serialized.chars().count() > max_chars {
+        let cut: String = serialized.chars().take(max_chars).collect();
+        Ok(json!({
+            "truncated": true,
+            "result_preview": format!("{cut}\n[... terpotong pada {max_chars} karakter dari {} ...]", serialized.chars().count()),
+        }))
+    } else {
+        Ok(json!({
+            "truncated": false,
+            "result": val,
+        }))
+    }
+}
+
+pub async fn browser_close() -> Result<Value, String> {
+    let mut guard = session_lock().lock().await;
+    let was_open = guard.take().is_some();
+    Ok(json!({ "closed": was_open }))
+}
+
+// ---------------------------------------------------------------- aksi DOM & navigasi
+
+async fn do_click(sess: &mut BrowserSession, target: &str, wait_ms: u64) -> Result<(), String> {
+    let selector = resolve_target_selector(target)?;
     let sel_json = serde_json::to_string(&selector).map_err(|e| e.to_string())?;
     let js = format!(
         r#"(() => {{
@@ -113,30 +380,20 @@ pub async fn browser_click(
             .unwrap_or("gagal mengklik elemen");
         return Err(msg.to_string());
     }
-
-    wait_for_ready(sess, wait_ms).await?;
-    capture_snapshot(sess, max_chars).await
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = sess.switch_to_new_tab_if_opened().await;
+    wait_for_ready(sess, wait_ms).await
 }
 
-pub async fn browser_type(
+async fn do_type(
+    sess: &mut BrowserSession,
     target: &str,
     text: &str,
     submit: bool,
     clear: bool,
-    max_chars: Option<usize>,
-) -> Result<Value, String> {
+    wait_ms_opt: Option<u64>,
+) -> Result<(), String> {
     let selector = resolve_target_selector(target)?;
-    let max_chars = max_chars.unwrap_or(DEFAULT_BROWSER_CHARS).clamp(500, 100_000);
-
-    let mut guard = session_lock().lock().await;
-    let sess = guard
-        .as_mut()
-        .ok_or_else(|| "browser belum dibuka; panggil browser_open dulu".to_string())?;
-    if !sess.is_alive() {
-        *guard = None;
-        return Err("proses browser sudah berhenti; panggil browser_open lagi".into());
-    }
-
     let sel_json = serde_json::to_string(&selector).map_err(|e| e.to_string())?;
     let text_json = serde_json::to_string(text).map_err(|e| e.to_string())?;
     let js = format!(
@@ -188,50 +445,120 @@ pub async fn browser_type(
             .unwrap_or("gagal mengetik ke elemen");
         return Err(msg.to_string());
     }
-
-    let wait_ms = if submit { 800 } else { 300 };
-    wait_for_ready(sess, wait_ms).await?;
-    capture_snapshot(sess, max_chars).await
+    if submit {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = sess.switch_to_new_tab_if_opened().await;
+    }
+    let wait_ms = wait_ms_opt
+        .unwrap_or(if submit { 800 } else { 300 })
+        .min(10_000);
+    wait_for_ready(sess, wait_ms).await
 }
 
-pub async fn browser_eval(script: &str, max_chars: Option<usize>) -> Result<Value, String> {
-    if script.trim().is_empty() {
-        return Err("parameter 'script' kosong".into());
+async fn do_select(sess: &mut BrowserSession, target: &str, choice: &str) -> Result<(), String> {
+    let selector = resolve_target_selector(target)?;
+    let sel_json = serde_json::to_string(&selector).map_err(|e| e.to_string())?;
+    let val_json = serde_json::to_string(choice).map_err(|e| e.to_string())?;
+    let js = format!(
+        r#"(() => {{
+            const el = document.querySelector({sel_json});
+            if (!el || !(el instanceof HTMLSelectElement)) {{
+                return {{ ok: false, error: "elemen <select> tidak ditemukan: " + {sel_json} }};
+            }}
+            const want = {val_json};
+            const wantLow = want.trim().toLowerCase();
+            const opt = Array.from(el.options).find(
+                o => o.value === want || o.text.trim().toLowerCase() === wantLow
+            );
+            if (!opt) return {{ ok: false, error: "opsi tidak ditemukan: " + want }};
+            el.value = opt.value;
+            el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            return {{ ok: true }};
+        }})()"#
+    );
+    let res = eval_json(sess, &js).await?;
+    if res.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = res
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("gagal memilih opsi");
+        return Err(msg.to_string());
     }
-    let max_chars = max_chars.unwrap_or(DEFAULT_BROWSER_CHARS).clamp(500, 100_000);
+    Ok(())
+}
 
-    let mut guard = session_lock().lock().await;
-    let sess = guard
-        .as_mut()
-        .ok_or_else(|| "browser belum dibuka; panggil browser_open dulu".to_string())?;
-    if !sess.is_alive() {
-        *guard = None;
-        return Err("proses browser sudah berhenti; panggil browser_open lagi".into());
-    }
-
-    let val = eval_json(sess, script).await?;
-    let serialized = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-    if serialized.chars().count() > max_chars {
-        let cut: String = serialized.chars().take(max_chars).collect();
-        Ok(json!({
-            "truncated": true,
-            "result_preview": format!("{cut}\n[... terpotong pada {max_chars} karakter dari {} ...]", serialized.chars().count()),
-        }))
+async fn do_scroll(sess: &mut BrowserSession, dir: &str) -> Result<(), String> {
+    let d = dir.trim().to_ascii_lowercase();
+    let js = if let Ok(px) = d.parse::<i64>() {
+        format!("window.scrollBy(0, {px}); true")
     } else {
-        Ok(json!({
-            "truncated": false,
-            "result": val,
-        }))
+        match d.as_str() {
+            "up" => "window.scrollBy(0, -Math.round(window.innerHeight * 0.75)); true".into(),
+            "top" => "window.scrollTo(0, 0); true".into(),
+            "bottom" => "window.scrollTo(0, document.body.scrollHeight); true".into(),
+            _ => "window.scrollBy(0, Math.round(window.innerHeight * 0.75)); true".into(),
+        }
+    };
+    let _ = eval_json(sess, &js).await?;
+    Ok(())
+}
+
+async fn wait_for_selector(
+    sess: &mut BrowserSession,
+    target: &str,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let selector = resolve_target_selector(target)?;
+    let sel_json = serde_json::to_string(&selector).map_err(|e| e.to_string())?;
+    let check_js = format!(
+        r#"(() => {{
+            const el = document.querySelector({sel_json});
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            return Boolean(st && st.display !== "none" && st.visibility !== "hidden");
+        }})()"#
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if let Ok(Value::Bool(true)) = eval_json(sess, &check_js).await {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timeout ({timeout_ms} ms) menunggu elemen '{selector}'"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
 
-pub async fn browser_close() -> Result<Value, String> {
-    let mut guard = session_lock().lock().await;
-    let was_open = guard.take().is_some();
-    Ok(json!({ "closed": was_open }))
+async fn do_history_nav(sess: &mut BrowserSession, forward: bool) -> Result<(), String> {
+    let hist = sess.cdp("Page.getNavigationHistory", json!({})).await?;
+    let cur_idx = hist
+        .get("currentIndex")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let entries = hist
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "riwayat navigasi tidak tersedia".to_string())?;
+    let next_idx = if forward { cur_idx + 1 } else { cur_idx - 1 };
+    if next_idx < 0 || (next_idx as usize) >= entries.len() {
+        return Err(if forward {
+            "tidak ada halaman berikutnya".into()
+        } else {
+            "tidak ada halaman sebelumnya".into()
+        });
+    }
+    let entry_id = entries[next_idx as usize]
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "entryId navigasi tidak valid".to_string())?;
+    sess.cdp("Page.navigateToHistoryEntry", json!({ "entryId": entry_id }))
+        .await?;
+    Ok(())
 }
-
-// ---------------------------------------------------------------- helper DOM & navigasi
 
 fn resolve_target_selector(target: &str) -> Result<String, String> {
     let t = target.trim();
@@ -258,6 +585,7 @@ async fn wait_for_ready(sess: &mut BrowserSession, settle_ms: u64) -> Result<(),
     if settle_ms > 0 {
         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
     }
+    sess.drain_events().await;
     Ok(())
 }
 
@@ -293,7 +621,11 @@ async fn eval_json(sess: &mut BrowserSession, expression: &str) -> Result<Value,
     }
 }
 
-async fn capture_snapshot(sess: &mut BrowserSession, max_chars: usize) -> Result<Value, String> {
+async fn capture_snapshot(
+    sess: &mut BrowserSession,
+    start_char: usize,
+    max_chars: usize,
+) -> Result<Value, String> {
     let js = format!(
         r#"(() => {{
             for (const old of document.querySelectorAll("[data-anvil-id]")) {{
@@ -349,25 +681,179 @@ async fn capture_snapshot(sess: &mut BrowserSession, max_chars: usize) -> Result
         .unwrap_or("")
         .to_string();
     let total_chars = raw_text.chars().count();
-    let truncated = total_chars > max_chars;
-    let final_text = if raw_text.is_empty() {
-        "(halaman tidak menghasilkan teks terlihat)".to_string()
-    } else if truncated {
-        let cut: String = raw_text.chars().take(max_chars).collect();
-        format!("{cut}\n\n[... terpotong pada {max_chars} karakter dari {total_chars} ...]")
+    let (final_text, actual_start, end_char, truncated) = if total_chars == 0 {
+        (
+            "(halaman tidak menghasilkan teks terlihat)".to_string(),
+            0,
+            0,
+            false,
+        )
+    } else if start_char >= total_chars {
+        (
+            format!("(sudah mencapai akhir teks, total {total_chars} karakter)"),
+            total_chars,
+            total_chars,
+            false,
+        )
     } else {
-        raw_text
+        let cut: String = raw_text.chars().skip(start_char).take(max_chars).collect();
+        let taken = cut.chars().count();
+        let end_c = start_char + taken;
+        let trunc = end_c < total_chars;
+        let out_text = if trunc {
+            format!(
+                "{cut}\n\n[... menampilkan karakter {start_char}..{end_c} dari {total_chars}; pakai start_char={end_c} dengan action='snapshot' untuk lanjut ...]"
+            )
+        } else {
+            cut
+        };
+        (out_text, start_char, end_c, trunc)
     };
+
     snap["text"] = Value::String(final_text);
+    snap["start_char"] = json!(actual_start);
+    snap["end_char"] = json!(end_char);
+    snap["total_chars"] = json!(total_chars);
     snap["truncated"] = Value::Bool(truncated);
+    if let Some(dialog_msg) = sess.last_dialog.take() {
+        snap["dialog"] = Value::String(dialog_msg);
+    }
     Ok(snap)
 }
 
-// ---------------------------------------------------------------- launch & CDP session
+// ---------------------------------------------------------------- launch, CDP & events
 
 impl BrowserSession {
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn handle_event(&mut self, ev: &Value) {
+        let Some(method) = ev.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        let params = ev.get("params").unwrap_or(&Value::Null);
+        match method {
+            "Page.javascriptDialogOpening" => {
+                let msg = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(dialog)")
+                    .to_string();
+                self.last_dialog = Some(msg);
+                self.next_id += 1;
+                let cmd = json!({
+                    "id": self.next_id,
+                    "method": "Page.handleJavaScriptDialog",
+                    "params": { "accept": true },
+                })
+                .to_string();
+                let _ = self.ws.send_text(&cmd).await;
+            }
+            "Network.requestWillBeSent" => {
+                let rtype = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Other");
+                if !matches!(rtype, "XHR" | "Fetch" | "Document") {
+                    return;
+                }
+                let req = params.get("request").unwrap_or(&Value::Null);
+                let url = req.get("url").and_then(Value::as_str).unwrap_or("");
+                if !url.starts_with("http") {
+                    return;
+                }
+                let req_id = params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let http_method = req
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_string();
+                if self.net_log.len() >= MAX_NET_LOG {
+                    self.net_log.pop_front();
+                }
+                self.net_log.push_back(NetEntry {
+                    request_id: req_id,
+                    method: http_method,
+                    url: url.chars().take(240).collect(),
+                    resource_type: rtype.to_string(),
+                    status: None,
+                    mime_type: None,
+                });
+            }
+            "Network.responseReceived" => {
+                let req_id = params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let resp = params.get("response").unwrap_or(&Value::Null);
+                let status = resp.get("status").and_then(Value::as_u64).map(|s| s as u16);
+                let mime = resp
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(entry) = self
+                    .net_log
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.request_id == req_id)
+                {
+                    entry.status = status;
+                    entry.mime_type = mime;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn drain_events(&mut self) {
+        for _ in 0..32 {
+            match self.ws.try_read_message(Duration::from_millis(45)).await {
+                Ok(Some(raw)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if v.get("id").is_none() {
+                            self.handle_event(&v).await;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    async fn switch_to_new_tab_if_opened(&mut self) -> Result<bool, String> {
+        let body = http_get_localhost(self.debug_port, "/json/list").await?;
+        let Value::Array(arr) = serde_json::from_str::<Value>(&body).map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+
+        for item in &arr {
+            if item.get("type").and_then(Value::as_str) != Some("page") {
+                continue;
+            }
+            let Some(tid) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+            if !self.known_target_ids.iter().any(|k| k == tid) && !url.starts_with("chrome://") {
+                let Some(ws_url) = item.get("webSocketDebuggerUrl").and_then(Value::as_str) else {
+                    continue;
+                };
+                self.known_target_ids.push(tid.to_string());
+                let new_ws = WsClient::connect_url(ws_url).await?;
+                self.ws = new_ws;
+                self.cdp("Page.enable", json!({})).await?;
+                self.cdp("Runtime.enable", json!({})).await?;
+                let _ = self.cdp("Network.enable", json!({})).await;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn cdp(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -381,29 +867,31 @@ impl BrowserSession {
         .to_string();
         self.ws.send_text(&payload).await?;
 
-        let fut = async {
-            loop {
-                let raw = self.ws.read_message().await?;
-                let v: Value = match serde_json::from_str(&raw) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                if v.get("id").and_then(Value::as_u64) == Some(id) {
-                    if let Some(err) = v.get("error") {
-                        let msg = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("CDP error");
-                        return Err(format!("CDP {method}: {msg}"));
-                    }
-                    return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-                }
+        let deadline = tokio::time::Instant::now() + CDP_TIMEOUT;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(format!("timeout menunggu CDP {method}"));
             }
-        };
-
-        tokio::time::timeout(CDP_TIMEOUT, fut)
-            .await
-            .map_err(|_| format!("timeout menunggu CDP {method}"))?
+            let raw = self.ws.read_message_deadline(deadline).await?;
+            let v: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(err) = v.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("CDP error");
+                    return Err(format!("CDP {method}: {msg}"));
+                }
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if v.get("id").is_none() {
+                self.handle_event(&v).await;
+            }
+        }
     }
 }
 
@@ -414,7 +902,12 @@ async fn ensure_session(slot: &mut Option<BrowserSession>) -> Result<(), String>
         }
         *slot = None;
     }
+    let session = launch_new_session().await?;
+    *slot = Some(session);
+    Ok(())
+}
 
+async fn launch_new_session() -> Result<BrowserSession, String> {
     let exe = find_browser_exe().ok_or_else(|| {
         "Chrome atau Edge tidak ditemukan (set ANVIL_BROWSER_PATH atau instal Chrome/Edge)".to_string()
     })?;
@@ -434,8 +927,8 @@ async fn ensure_session(slot: &mut Option<BrowserSession>) -> Result<(), String>
     };
 
     let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let profile_dir = std::env::temp_dir()
-        .join(format!("mcp_server_browser_{}_{seq}", std::process::id()));
+    let profile_dir =
+        std::env::temp_dir().join(format!("mcp_server_browser_{}_{seq}", std::process::id()));
     std::fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("gagal membuat direktori profil browser: {e}"))?;
 
@@ -464,10 +957,9 @@ async fn ensure_session(slot: &mut Option<BrowserSession>) -> Result<(), String>
             format!("gagal menjalankan {}: {e}", exe.display())
         })?;
 
-    // Guard sementara supaya bila handshake gagal, proses browser & profil tetap bersih.
     let mut temp_guard = Some((child, profile_dir.clone()));
 
-    let ws_url = match wait_for_ws_url(port).await {
+    let (target_id, ws_url) = match wait_for_ws_target(port).await {
         Ok(u) => u,
         Err(e) => {
             if let Some((mut c, dir)) = temp_guard.take() {
@@ -495,27 +987,35 @@ async fn ensure_session(slot: &mut Option<BrowserSession>) -> Result<(), String>
     let mut session = BrowserSession {
         child,
         profile_dir,
+        debug_port: port,
+        known_target_ids: vec![target_id],
         ws,
         next_id: 0,
         browser_name,
+        net_log: VecDeque::with_capacity(MAX_NET_LOG),
+        last_dialog: None,
     };
 
     session.cdp("Page.enable", json!({})).await?;
     session.cdp("Runtime.enable", json!({})).await?;
-    *slot = Some(session);
-    Ok(())
+    let _ = session.cdp("Network.enable", json!({})).await;
+    Ok(session)
 }
 
-async fn wait_for_ws_url(port: u16) -> Result<String, String> {
+async fn wait_for_ws_target(port: u16) -> Result<(String, String), String> {
     for _ in 0..50 {
         if let Ok(body) = http_get_localhost(port, "/json/list").await {
             if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&body) {
-                if let Some(ws) = arr
+                if let Some(target) = arr
                     .iter()
                     .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-                    .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
                 {
-                    return Ok(ws.to_string());
+                    if let (Some(id), Some(ws)) = (
+                        target.get("id").and_then(Value::as_str),
+                        target.get("webSocketDebuggerUrl").and_then(Value::as_str),
+                    ) {
+                        return Ok((id.to_string(), ws.to_string()));
+                    }
                 }
             }
         }
@@ -760,7 +1260,7 @@ impl WsClient {
         })
     }
 
-    async fn read_exact_bytes(&mut self, n: usize) -> Result<Vec<u8>, String> {
+    async fn ensure_buffered(&mut self, n: usize) -> Result<(), String> {
         while self.read_buf.len() < n {
             let mut tmp = [0u8; 4096];
             let got = self
@@ -773,6 +1273,11 @@ impl WsClient {
             }
             self.read_buf.extend_from_slice(&tmp[..got]);
         }
+        Ok(())
+    }
+
+    async fn read_exact_bytes(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        self.ensure_buffered(n).await?;
         let out: Vec<u8> = self.read_buf.drain(..n).collect();
         Ok(out)
     }
@@ -800,7 +1305,34 @@ impl WsClient {
         self.send_frame(0x1, text.as_bytes()).await
     }
 
-    async fn read_message(&mut self) -> Result<String, String> {
+    /// Tunggu 1 pesan lengkap dengan batas waktu idle hanya pada awal frame pertama.
+    async fn try_read_message(&mut self, idle_wait: Duration) -> Result<Option<String>, String> {
+        if self.read_buf.len() < 2 {
+            let mut tmp = [0u8; 4096];
+            match tokio::time::timeout(idle_wait, self.stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => return Err("koneksi WebSocket ditutup".into()),
+                Ok(Ok(n)) => self.read_buf.extend_from_slice(&tmp[..n]),
+                Ok(Err(e)) => return Err(format!("gagal baca frame WS: {e}")),
+                Err(_) => return Ok(None),
+            }
+            if self.read_buf.len() < 2 {
+                return Ok(None);
+            }
+        }
+        self.read_full_message().await.map(Some)
+    }
+
+    async fn read_message_deadline(&mut self, deadline: tokio::time::Instant) -> Result<String, String> {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("timeout baca pesan WS".into());
+        }
+        tokio::time::timeout(deadline - now, self.read_full_message())
+            .await
+            .map_err(|_| "timeout baca pesan WS".to_string())?
+    }
+
+    async fn read_full_message(&mut self) -> Result<String, String> {
         let mut msg_bytes: Vec<u8> = Vec::new();
         let mut collecting = false;
 
@@ -848,12 +1380,9 @@ impl WsClient {
             match opcode {
                 0x8 => return Err("browser menutup koneksi DevTools".into()),
                 0x9 => {
-                    // Ping -> balas Pong
                     self.send_frame(0xA, &payload).await?;
                 }
-                0xA => {
-                    // Pong -> abaikan
-                }
+                0xA => {}
                 0x1 | 0x2 => {
                     msg_bytes.clear();
                     msg_bytes.extend_from_slice(&payload);
@@ -971,7 +1500,6 @@ mod tests {
 
     #[test]
     fn browser_ditemukan_di_windows() {
-        // Pada Windows dengan Chrome/Edge terinstal, find_browser_exe harus menemukan salah satunya.
         #[cfg(windows)]
         assert!(find_browser_exe().is_some(), "Chrome/Edge tidak terdeteksi");
     }
