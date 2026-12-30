@@ -5,6 +5,7 @@
 //! penyedia cadangan (DDG html + cookie jar per permintaan, lalu Bing) dan penyedia yang
 //! dipakai dilaporkan balik ke pemanggil secara transparan.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,8 @@ const MAX_FETCH_BYTES: &str = "5242880"; // 5 MB
 /// Batas bawaan teks yang dikembalikan fetch_url agar konteks model lokal tidak cepat penuh.
 const MAX_TEXT_CHARS: usize = 16_000;
 const MAX_LINKS: usize = 25;
+const MAX_FORMS: usize = 8;
+const MAX_BATCH_URLS: usize = 6;
 
 /// Penanda unik pemisah body dan metadata curl (bekerja meski body tanpa newline akhir).
 const TAIL_PREFIX: &str = "\n__MCP_CURL_META__:";
@@ -46,10 +49,14 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn next_cookie_jar() -> TempFileGuard {
+fn next_temp_file(prefix: &str, ext: &str) -> TempFileGuard {
     let seq = COOKIE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    TempFileGuard(std::env::temp_dir().join(format!("mcp_server_ddg_{pid}_{seq}.txt")))
+    TempFileGuard(std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}.{ext}")))
+}
+
+fn next_cookie_jar() -> TempFileGuard {
+    next_temp_file("mcp_server_ddg", "txt")
 }
 
 // ---------------------------------------------------------------- curl
@@ -380,6 +387,15 @@ pub async fn fetch_url(
     max_chars: Option<usize>,
     include_links: bool,
 ) -> Result<serde_json::Value, String> {
+    fetch_url_with_format(url, max_chars, include_links, true).await
+}
+
+pub async fn fetch_url_with_format(
+    url: &str,
+    max_chars: Option<usize>,
+    include_links: bool,
+    as_markdown: bool,
+) -> Result<serde_json::Value, String> {
     let target = normalize_url(url)?;
     let max_chars = max_chars.unwrap_or(MAX_TEXT_CHARS).clamp(500, 200_000);
     let target_for_curl = target.clone();
@@ -452,17 +468,31 @@ pub async fn fetch_url(
             || trimmed_lower.starts_with("<html")
             || trimmed_lower.starts_with('<'));
 
-    let (title, raw_text, links) = if is_html {
+    let (title, raw_text, links, forms) = if is_html {
         let title = extract_tag_text(&raw.body, "title");
-        let text = html_to_text(&raw.body);
+        let text = if as_markdown {
+            html_to_markdown(&raw.body)
+        } else {
+            html_to_text(&raw.body)
+        };
         let links = if include_links {
             extract_links(&raw.body, &effective_url, MAX_LINKS)
         } else {
             Vec::new()
         };
-        (title, text, links)
+        let forms = if include_links {
+            extract_forms(&raw.body, &effective_url, MAX_FORMS)
+        } else {
+            Vec::new()
+        };
+        (title, text, links, forms)
     } else {
-        (String::new(), normalize_plain_lines(&raw.body), Vec::new())
+        (
+            String::new(),
+            normalize_plain_lines(&raw.body),
+            Vec::new(),
+            Vec::new(),
+        )
     };
 
     let total_chars = raw_text.chars().count();
@@ -488,10 +518,275 @@ pub async fn fetch_url(
     if !links.is_empty() {
         out["links"] = serde_json::Value::Array(links);
     }
+    if !forms.is_empty() {
+        out["forms"] = serde_json::Value::Array(forms);
+    }
     Ok(out)
 }
 
-fn normalize_url(url: &str) -> Result<String, String> {
+// ---------------------------------------------------------------- tool 3: fetch_many
+
+pub async fn fetch_many(
+    urls: Vec<String>,
+    max_chars_per_url: Option<usize>,
+    include_links: bool,
+) -> Result<serde_json::Value, String> {
+    if urls.is_empty() {
+        return Err("parameter 'urls' kosong".into());
+    }
+    let per_url_max = max_chars_per_url.unwrap_or(3_500).clamp(500, 50_000);
+    let limited: Vec<String> = urls.into_iter().take(MAX_BATCH_URLS).collect();
+
+    let mut handles = Vec::with_capacity(limited.len());
+    for u in limited {
+        handles.push((
+            u.clone(),
+            tokio::spawn(async move {
+                fetch_url_with_format(&u, Some(per_url_max), include_links, true).await
+            }),
+        ));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for (url, handle) in handles {
+        match handle.await {
+            Ok(Ok(mut val)) => {
+                val["ok"] = serde_json::json!(true);
+                results.push(val);
+            }
+            Ok(Err(e)) => {
+                results.push(serde_json::json!({
+                    "url": url,
+                    "ok": false,
+                    "error": e,
+                }));
+            }
+            Err(e) => {
+                results.push(serde_json::json!({
+                    "url": url,
+                    "ok": false,
+                    "error": format!("task gagal: {e}"),
+                }));
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "count": results.len(),
+        "results": results,
+    }))
+}
+
+// ---------------------------------------------------------------- tool 4: http_request
+
+pub struct HttpRequestArgs {
+    pub url: String,
+    pub method: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Option<String>,
+    pub follow_redirects: bool,
+    pub max_chars: usize,
+    pub session: Option<String>,
+}
+
+pub async fn http_request(args: HttpRequestArgs) -> Result<serde_json::Value, String> {
+    let target = normalize_url(&args.url)?;
+    let method = args.method.trim().to_ascii_uppercase();
+    const ALLOWED_METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    if !ALLOWED_METHODS.contains(&method.as_str()) {
+        return Err(format!(
+            "metode HTTP '{method}' tidak didukung (gunakan GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)"
+        ));
+    }
+
+    for (k, v) in &args.headers {
+        if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
+            return Err("header mengandung karakter kontrol tidak valid".into());
+        }
+    }
+
+    let max_chars = args.max_chars.clamp(500, 200_000);
+    let session_jar = args.session.as_deref().and_then(|s| {
+        let safe: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(32)
+            .collect();
+        if safe.is_empty() {
+            None
+        } else {
+            Some(
+                std::env::temp_dir()
+                    .join(format!("mcp_server_sess_{}_{safe}.txt", std::process::id())),
+            )
+        }
+    });
+
+    let target_clone = target.clone();
+    let method_clone = method.clone();
+    let headers = args.headers;
+    let body = args.body;
+    let follow_redirects = args.follow_redirects;
+
+    let (raw, resp_headers) = tokio::task::spawn_blocking(move || {
+        let hdr_guard = next_temp_file("mcp_server_hdr", "txt");
+        let hdr_path = hdr_guard.0.to_string_lossy().to_string();
+
+        let body_guard = if let Some(ref b) = body {
+            let g = next_temp_file("mcp_server_body", "bin");
+            std::fs::write(&g.0, b.as_bytes())
+                .map_err(|e| format!("gagal menulis body sementara: {e}"))?;
+            Some(g)
+        } else {
+            None
+        };
+
+        let mut cmd_args: Vec<String> = vec![
+            "-s".into(),
+            "--compressed".into(),
+            "--proto".into(),
+            "=http,https".into(),
+            "--proto-redir".into(),
+            "=http,https".into(),
+            "--max-filesize".into(),
+            MAX_FETCH_BYTES.into(),
+            "--connect-timeout".into(),
+            "10".into(),
+            "--max-time".into(),
+            FETCH_TIMEOUT.into(),
+            "-A".into(),
+            UA_CHROME.into(),
+            "-D".into(),
+            hdr_path,
+            "-w".into(),
+            TAIL_FLAG.into(),
+        ];
+
+        if follow_redirects {
+            cmd_args.push("-L".into());
+            cmd_args.push("--max-redirs".into());
+            cmd_args.push("8".into());
+        }
+
+        if method_clone == "HEAD" {
+            cmd_args.push("-I".into());
+        } else {
+            cmd_args.push("-X".into());
+            cmd_args.push(method_clone.clone());
+        }
+
+        for (k, v) in &headers {
+            cmd_args.push("-H".into());
+            cmd_args.push(format!("{k}: {v}"));
+        }
+
+        if let Some(ref jar) = session_jar {
+            let jar_s = jar.to_string_lossy().to_string();
+            cmd_args.push("-b".into());
+            cmd_args.push(jar_s.clone());
+            cmd_args.push("-c".into());
+            cmd_args.push(jar_s);
+        }
+
+        if let Some(ref bg) = body_guard {
+            cmd_args.push("--data-binary".into());
+            cmd_args.push(format!("@{}", bg.0.to_string_lossy()));
+        }
+
+        cmd_args.push(target_clone);
+
+        let str_refs: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
+        let raw = curl(&str_refs)?;
+        let hdr_raw = std::fs::read_to_string(&hdr_guard.0).unwrap_or_default();
+        let parsed_headers = parse_http_headers(&hdr_raw);
+        Ok::<(Raw, serde_json::Value), String>((raw, parsed_headers))
+    })
+    .await
+    .map_err(|e| format!("task http_request gagal: {e}"))??;
+
+    let status: u16 = raw.status.parse().unwrap_or(0);
+    let effective_url = if raw.final_url.is_empty() {
+        target.clone()
+    } else {
+        raw.final_url.clone()
+    };
+
+    if raw.looks_binary {
+        return Ok(serde_json::json!({
+            "method": method,
+            "url": target,
+            "final_url": effective_url,
+            "http_status": status,
+            "content_type": raw.ctype,
+            "headers": resp_headers,
+            "body": format!("(konten biner {} byte bertipe '{}' tidak ditampilkan sebagai teks)", raw.body_bytes_len, raw.ctype),
+            "truncated": false,
+        }));
+    }
+
+    let (body_out, truncated) = if method == "HEAD" {
+        (String::new(), false)
+    } else {
+        let total_chars = raw.body.chars().count();
+        let truncated = total_chars > max_chars;
+        let b = if truncated {
+            let cut: String = raw.body.chars().take(max_chars).collect();
+            format!("{cut}\n\n[... terpotong pada {max_chars} karakter dari {total_chars} ...]")
+        } else {
+            raw.body
+        };
+        (b, truncated)
+    };
+
+    Ok(serde_json::json!({
+        "method": method,
+        "url": target,
+        "final_url": effective_url,
+        "http_status": status,
+        "content_type": raw.ctype,
+        "headers": resp_headers,
+        "body": body_out,
+        "truncated": truncated,
+    }))
+}
+
+/// Parse header respons HTTP (ambil blok terakhir jika terjadi redirect).
+fn parse_http_headers(raw: &str) -> serde_json::Value {
+    let normalized = raw.replace("\r\n", "\n");
+    let last_block = normalized
+        .trim_end()
+        .rsplit("\n\n")
+        .find(|b| b.trim_start().to_ascii_lowercase().starts_with("http/"))
+        .unwrap_or(&normalized);
+
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in last_block.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.to_ascii_lowercase().starts_with("http/") {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            map.entry(key).or_default().push(val);
+        }
+    }
+
+    let mut obj = serde_json::Map::new();
+    for (k, vals) in map {
+        if vals.len() == 1 {
+            obj.insert(k, serde_json::Value::String(vals.into_iter().next().unwrap()));
+        } else {
+            obj.insert(
+                k,
+                serde_json::Value::Array(vals.into_iter().map(serde_json::Value::String).collect()),
+            );
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+pub fn normalize_url(url: &str) -> Result<String, String> {
     let u = url.trim();
     if u.is_empty() {
         return Err("parameter 'url' kosong".into());
@@ -805,6 +1100,188 @@ pub fn html_to_text(html: &str) -> String {
     normalize_plain_lines(&out)
 }
 
+/// Konversi HTML ke Markdown ringkas: pertahankan heading (#), list (-), blok kode (<pre>/<code>),
+/// kutipan (>), dan baris tabel (|), sambil membuang script/style.
+pub fn html_to_markdown(html: &str) -> String {
+    let b = html.as_bytes();
+    let mut out = String::with_capacity(html.len() / 3);
+    let mut skip: Option<String> = None;
+    let mut depth = 0usize;
+    let mut in_pre = false;
+    let mut in_row = false;
+    let mut i = 0usize;
+
+    while i < b.len() {
+        if b[i] == b'<' {
+            if let Some(tag) = parse_tag(html, i) {
+                let name = tag.name.to_ascii_lowercase();
+                match skip.as_deref() {
+                    None => {
+                        if !tag.close && (name == "script" || name == "style") {
+                            if let Some(close_end) = find_rawtext_close(html, tag.end, &name) {
+                                i = close_end;
+                                continue;
+                            }
+                            break;
+                        } else if !tag.close && SKIP_TAGS.contains(&name.as_str()) {
+                            skip = Some(name);
+                            depth = 1;
+                        } else if name == "pre" {
+                            if !tag.close && !in_pre {
+                                in_pre = true;
+                                out.push_str("\n```\n");
+                            } else if tag.close && in_pre {
+                                in_pre = false;
+                                if !out.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                                out.push_str("```\n");
+                            }
+                        } else if name == "code" && !in_pre {
+                            out.push('`');
+                        } else if matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                            if !tag.close {
+                                let level = name[1..].parse::<usize>().unwrap_or(1);
+                                out.push_str("\n\n");
+                                for _ in 0..level {
+                                    out.push('#');
+                                }
+                                out.push(' ');
+                            } else {
+                                out.push_str("\n\n");
+                            }
+                        } else if name == "li" {
+                            if !tag.close {
+                                out.push_str("\n- ");
+                            } else {
+                                out.push('\n');
+                            }
+                        } else if name == "blockquote" {
+                            if !tag.close {
+                                out.push_str("\n> ");
+                            } else {
+                                out.push('\n');
+                            }
+                        } else if name == "hr" {
+                            out.push_str("\n---\n");
+                        } else if name == "tr" {
+                            if !tag.close {
+                                in_row = true;
+                                out.push('\n');
+                            } else {
+                                if in_row {
+                                    out.push('|');
+                                }
+                                in_row = false;
+                                out.push('\n');
+                            }
+                        } else if name == "td" || name == "th" {
+                            if !tag.close {
+                                out.push_str("| ");
+                            } else {
+                                out.push(' ');
+                            }
+                        } else if !in_pre && BLOCK_TAGS.contains(&name.as_str()) {
+                            out.push('\n');
+                        }
+                    }
+                    Some(cur) => {
+                        if name == cur {
+                            if tag.close {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    skip = None;
+                                }
+                            } else {
+                                depth += 1;
+                            }
+                        }
+                    }
+                }
+                i = tag.end;
+                continue;
+            }
+            if skip.is_none() {
+                out.push('<');
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'&' {
+            if skip.is_none() {
+                let (t, next) = decode_entity_at(html, i);
+                out.push_str(&t);
+                i = next;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let c = html[i..].chars().next().unwrap_or('\u{fffd}');
+        if skip.is_none() {
+            if in_pre {
+                if c != '\r' {
+                    out.push(c);
+                }
+            } else if c == '\n' || c == '\r' || c == '\t' {
+                out.push(' ');
+            } else {
+                out.push(c);
+            }
+        }
+        i += c.len_utf8();
+    }
+
+    normalize_markdown_lines(&out)
+}
+
+fn normalize_markdown_lines(s: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut prev_empty = true;
+
+    for raw_line in s.split('\n') {
+        let trimmed = raw_line.trim();
+        if trimmed == "```" {
+            if !in_fence {
+                in_fence = true;
+                prev_empty = false;
+                lines.push("```".to_string());
+            } else {
+                in_fence = false;
+                prev_empty = false;
+                lines.push("```".to_string());
+            }
+            continue;
+        }
+
+        if in_fence {
+            lines.push(raw_line.trim_end().to_string());
+            prev_empty = false;
+            continue;
+        }
+
+        let cleaned: String = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            if !prev_empty {
+                lines.push(String::new());
+                prev_empty = true;
+            }
+        } else {
+            lines.push(cleaned);
+            prev_empty = false;
+        }
+    }
+
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
 fn normalize_plain_lines(s: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for line in s.split('\n') {
@@ -1062,6 +1539,100 @@ fn extract_links(html: &str, base_url: &str, max_links: usize) -> Vec<serde_json
     }
 
     links
+}
+
+fn extract_forms(html: &str, base_url: &str, max_forms: usize) -> Vec<serde_json::Value> {
+    let lower = html.to_ascii_lowercase();
+    let mut forms = Vec::new();
+    let mut pos = 0usize;
+
+    while forms.len() < max_forms {
+        let Some(rel) = lower[pos..].find("<form") else {
+            break;
+        };
+        let i = pos + rel;
+        if !is_tag_match(&lower, i, "form") {
+            pos = i + 5;
+            continue;
+        }
+        let Some(open_tag) = parse_tag(html, i) else {
+            pos = i + 5;
+            continue;
+        };
+        if open_tag.close {
+            pos = open_tag.end;
+            continue;
+        }
+        let form_end = lower[open_tag.end..]
+            .find("</form>")
+            .map(|r| open_tag.end + r)
+            .unwrap_or_else(|| floor_char_boundary(html, open_tag.end + 8000));
+        let tag_slice = &html[i..open_tag.end];
+        let action_raw = attr(tag_slice, "action").unwrap_or_default();
+        let action = if action_raw.trim().is_empty() {
+            base_url.to_string()
+        } else {
+            resolve_url(base_url, &action_raw).unwrap_or(action_raw)
+        };
+        let method = attr(tag_slice, "method")
+            .map(|m| m.trim().to_ascii_uppercase())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "GET".to_string());
+
+        let inner = &html[open_tag.end..form_end];
+        let inner_lower = &lower[open_tag.end..form_end];
+        let mut fields = Vec::new();
+        let mut fpos = 0usize;
+        while fields.len() < 20 {
+            let Some(frel) = inner_lower[fpos..].find('<') else {
+                break;
+            };
+            let fi = fpos + frel;
+            let is_field = is_tag_match(inner_lower, fi, "input")
+                || is_tag_match(inner_lower, fi, "textarea")
+                || is_tag_match(inner_lower, fi, "select");
+            if !is_field {
+                fpos = fi + 1;
+                continue;
+            }
+            let Some(ftag) = parse_tag(inner, fi) else {
+                fpos = fi + 1;
+                continue;
+            };
+            fpos = ftag.end;
+            if ftag.close {
+                continue;
+            }
+            let fslice = &inner[fi..ftag.end];
+            let fname = attr(fslice, "name")
+                .or_else(|| attr(fslice, "id"))
+                .unwrap_or_default();
+            if fname.is_empty() {
+                continue;
+            }
+            let ftype = attr(fslice, "type")
+                .unwrap_or_else(|| ftag.name.to_ascii_lowercase());
+            let mut fobj = serde_json::json!({
+                "name": fname,
+                "type": ftype,
+            });
+            if let Some(ph) = attr(fslice, "placeholder") {
+                if !ph.is_empty() {
+                    fobj["placeholder"] = serde_json::Value::String(ph);
+                }
+            }
+            fields.push(fobj);
+        }
+
+        forms.push(serde_json::json!({
+            "method": method,
+            "action": action,
+            "fields": fields,
+        }));
+        pos = form_end;
+    }
+
+    forms
 }
 
 fn resolve_url(base: &str, href: &str) -> Option<String> {
@@ -1581,5 +2152,43 @@ mod tests {
     #[test]
     fn form_encode_benar() {
         assert_eq!(form_encode("rust async & more"), "rust+async+%26+more");
+    }
+
+    #[test]
+    fn markdown_dan_form_extraction() {
+        let html = r#"
+        <html><body>
+          <h1>Judul Utama</h1>
+          <p>Paragraf dengan <code>inline_fn()</code> dan <b>tebal</b>.</p>
+          <ul><li>Item satu</li><li>Item dua</li></ul>
+          <pre>fn main() {
+    println!("halo");
+}</pre>
+          <table><tr><th>Nama</th><th>Nilai</th></tr><tr><td>A</td><td>1</td></tr></table>
+          <form action="/login" method="post">
+            <input type="text" name="username" placeholder="User">
+            <input type="password" name="password">
+          </form>
+        </body></html>"#;
+        let md = html_to_markdown(html);
+        assert!(md.contains("# Judul Utama"), "{md}");
+        assert!(md.contains("`inline_fn()`"), "{md}");
+        assert!(md.contains("- Item satu"), "{md}");
+        assert!(md.contains("```\nfn main() {\n    println!(\"halo\");\n}\n```"), "{md}");
+        assert!(md.contains("| Nama | Nilai |"), "{md}");
+
+        let forms = extract_forms(html, "https://app.test/auth", 5);
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0]["method"], "POST");
+        assert_eq!(forms[0]["action"], "https://app.test/login");
+        assert_eq!(forms[0]["fields"][0]["name"], "username");
+    }
+
+    #[test]
+    fn parse_http_headers_redirect_dan_multi_cookie() {
+        let raw = "HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n";
+        let hdrs = parse_http_headers(raw);
+        assert_eq!(hdrs["content-type"], "application/json");
+        assert_eq!(hdrs["set-cookie"], serde_json::json!(["a=1", "b=2"]));
     }
 }

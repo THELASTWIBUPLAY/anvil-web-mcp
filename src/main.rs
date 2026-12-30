@@ -6,6 +6,7 @@
 //!   mcp_server.exe --search <query> [--limit 8]    : cari di web langsung dari CLI (JSON)
 //!   mcp_server.exe --fetch <url> [--max-chars N] [--no-links] : ambil halaman dari CLI (JSON)
 
+mod browser;
 mod rpc;
 mod web;
 
@@ -180,7 +181,10 @@ async fn main() {
 
     match mode {
         CliMode::Help => print_help(),
-        CliMode::Stdio => run_stdio().await,
+        CliMode::Stdio => {
+            run_stdio().await;
+            let _ = browser::browser_close().await;
+        }
         CliMode::Search { query, limit } => match web::web_search(&query, limit).await {
             Ok(v) => println!("{v}"),
             Err(e) => {

@@ -1,20 +1,24 @@
 # anvil-web-mcp
 
-Lightweight Rust MCP server and CLI web toolset (`web_search` + `fetch_url`) built on top of `axum`, `tokio`, `serde_json`, and the system `curl` binary.
+Lightweight **hybrid** Rust MCP server and CLI web toolset built on `axum`, `tokio`, `serde_json`, system `curl`, and headless Chrome/Edge via Chrome DevTools Protocol (CDP) — with **zero API keys** and **offline-buildable minimal dependencies**.
 
-Designed to build offline with minimal dependencies (no `rmcp`, `reqwest`, or `scraper`) and work without any search API keys.
+## Hybrid Architecture (9 MCP Tools)
 
-## Features
+### Fast Path (`curl` — low RAM, < 0.5s, token-efficient)
+- **`web_search`** — DuckDuckGo Lite -> DuckDuckGo HTML (isolated per-request cookie jar) -> Bing fallback (with Base64URL destination decoding and ad filtering).
+- **`fetch_url`** — Fetches `http`/`https` pages and converts HTML into clean **Markdown** (headings, lists, code fences, inline code, blockquotes, tables) or plain text, plus up to 25 resolved links and `<form>` metadata.
+- **`fetch_many`** — Fetches up to 6 URLs concurrently in a single call.
+- **`http_request`** — Full HTTP client (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) with custom headers, raw/JSON body, redirect control, response header inspection, and optional cookie sessions.
 
-- **Zero API keys required:** `web_search` tries DuckDuckGo Lite, falls back to DuckDuckGo HTML (with an isolated per-request temporary cookie jar), and falls back to Bing (with Base64URL destination decoding).
-- **Minimal dependencies:** Only `axum = "0.8"`, `serde_json = "1"`, and `tokio = "1"` (without `tokio/process` — executes `curl` / `curl.exe` via `std::process::Command` inside `spawn_blocking`).
-- **Dual MCP transport + direct CLI modes:**
-  - **Stdio MCP** (`--stdio`) for standard MCP clients
-  - **HTTP MCP** (`POST /mcp`, `GET /health`)
-  - **Direct CLI** (`--search`, `--fetch`, `--fetch-file`) returning JSON to stdout — handy for restricted sandboxes without an MCP client
-- **Safe & compact `fetch_url`:**
-  - Enforces `http`/`https` schemes and redirect protocols (`--proto =http,https --proto-redir =http,https`), max 8 redirects, and 5 MB max response size
-  - Converts HTML to clean plain text (strips `script`/`style`/`noscript`/`svg`/`template`, decodes HTML entities), preserves line breaks for plain text/JSON/Markdown, detects binary responses, and optionally extracts up to 25 resolved page links
+### Browser Path (On-demand Headless Chrome / Edge via CDP)
+Built with a pure-Rust RFC 6455 WebSocket + localhost CDP client (`src/browser.rs`, no extra WebSocket crates). Starts lazily on first call and keeps an isolated temporary profile:
+- **`browser_open`** — Navigates with full JavaScript/SPA execution and returns visible text plus up to 50 numbered interactive elements (`id`).
+- **`browser_click`** — Clicks an element by numeric `id` or CSS selector and returns an updated snapshot.
+- **`browser_type`** — Types into inputs/textareas/selects/contentEditable elements (compatible with React/Vue controlled inputs) with optional Enter/submit.
+- **`browser_eval`** — Evaluates JavaScript (including `Promise`s) in the active page.
+- **`browser_close`** — Terminates the headless browser process and deletes its temporary profile directory.
+
+Override the browser executable path anytime with `ANVIL_BROWSER_PATH`.
 
 ## Build & Test
 
@@ -23,11 +27,11 @@ cargo test --offline
 cargo build --release --offline
 ```
 
-*(Omit `--offline` if building in a normal environment without a pre-populated Cargo cache.)*
+*(Omit `--offline` when building without a pre-populated Cargo cache.)*
 
 ## Usage
 
-### 1. MCP Stdio Mode
+### 1. MCP Stdio Mode (Recommended for AnviLLM / Claude Desktop / Cline / Roo Code / OpenCode)
 ```powershell
 .\target\release\mcp_server.exe --stdio
 ```
@@ -62,19 +66,3 @@ Example `mcpServers` config:
 # Fetch a URL from the first non-empty line of a file
 .\target\release\mcp_server.exe --fetch-file url.txt --max-chars 8000 --no-links
 ```
-
-Or via `cargo run` from a restricted environment:
-```powershell
-cargo run -q --offline --release --manifest-path path\to\mcp_server\Cargo.toml -- --search "rust async" --limit 5
-cargo run -q --offline --release --manifest-path path\to\mcp_server\Cargo.toml -- --fetch-file url.txt
-```
-
-## Tools Exposed over MCP
-
-- **`web_search`**:
-  - `query` (string, required)
-  - `limit` (integer, optional, `1..=20`, default `8`)
-- **`fetch_url`**:
-  - `url` (string, required)
-  - `max_chars` (integer, optional, `500..=200000`, default `16000`)
-  - `include_links` (boolean, optional, default `true`, up to 25 unique resolved links)
