@@ -1,10 +1,10 @@
 //! Kontrol browser headless (Chrome / Edge) lewat Chrome DevTools Protocol (CDP)
 //! tanpa dependensi eksternal (HTTP localhost + WebSocket RFC 6455 murni di atas tokio).
-//! Mendukung: navigasi SPA, aksi interaktif (click/type/select/scroll/wait/back/forward),
-//! auto-dismiss dialog JS, deteksi tab baru (target=_blank), network XHR/fetch sniffer,
-//! dan oneshot render untuk fallback otomatis fetch_url.
+//! Mendukung: navigasi SPA, multi-tab (tabs/new_tab/switch_tab/close_tab), cookies & storage,
+//! screenshot/PDF, console logs, hover/press_key, aksi interaktif DOM, auto-dismiss dialog JS,
+//! network XHR/fetch sniffer, dan oneshot render untuk fallback otomatis.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -19,11 +19,13 @@ use tokio::sync::Mutex;
 use crate::web::normalize_url;
 
 const DEFAULT_BROWSER_CHARS: usize = 12_000;
-const MAX_ELEMENTS: usize = 50;
+const MAX_ELEMENTS: usize = 65;
 const MAX_NET_LOG: usize = 60;
+const MAX_CONSOLE_LOG: usize = 60;
 const CDP_TIMEOUT: Duration = Duration::from_secs(25);
 
 static PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 static BROWSER: OnceLock<Mutex<Option<BrowserSession>>> = OnceLock::new();
 
 fn session_lock() -> &'static Mutex<Option<BrowserSession>> {
@@ -40,6 +42,21 @@ struct NetEntry {
     mime_type: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct ConsoleEntry {
+    level: String,
+    text: String,
+}
+
+#[derive(Clone, Debug)]
+struct TabInfo {
+    index: usize,
+    id: String,
+    title: String,
+    url: String,
+    ws_url: String,
+}
+
 pub struct RenderedPage {
     pub url: String,
     pub title: String,
@@ -51,11 +68,13 @@ struct BrowserSession {
     child: Child,
     profile_dir: PathBuf,
     debug_port: u16,
+    active_target_id: String,
     known_target_ids: Vec<String>,
     ws: WsClient,
     next_id: u64,
     browser_name: String,
     net_log: VecDeque<NetEntry>,
+    console_log: VecDeque<ConsoleEntry>,
     last_dialog: Option<String>,
 }
 
@@ -127,8 +146,17 @@ pub async fn browser_open(
     url: &str,
     wait_ms: Option<u64>,
     max_chars: Option<usize>,
+    headers: Option<BTreeMap<String, String>>,
 ) -> Result<Value, String> {
     let target = normalize_url(url)?;
+    if let Some(ref hdrs) = headers {
+        for (k, v) in hdrs {
+            if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
+                return Err("header mengandung karakter kontrol tidak valid".into());
+            }
+        }
+    }
+
     let wait_ms = wait_ms.unwrap_or(800).min(10_000);
     let max_chars = max_chars.unwrap_or(DEFAULT_BROWSER_CHARS).clamp(500, 100_000);
 
@@ -136,7 +164,20 @@ pub async fn browser_open(
     ensure_session(&mut guard).await?;
     let sess = guard.as_mut().unwrap();
     sess.net_log.clear();
+    sess.console_log.clear();
     sess.last_dialog = None;
+
+    let mut hdr_map = serde_json::Map::new();
+    if let Some(hdrs) = headers {
+        for (k, v) in hdrs {
+            hdr_map.insert(k, Value::String(v));
+        }
+    }
+    sess.cdp(
+        "Network.setExtraHTTPHeaders",
+        json!({ "headers": Value::Object(hdr_map) }),
+    )
+    .await?;
 
     let nav = sess.cdp("Page.navigate", json!({ "url": target })).await?;
     if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
@@ -148,6 +189,7 @@ pub async fn browser_open(
     wait_for_ready(sess, wait_ms).await?;
     let mut snap = capture_snapshot(sess, 0, max_chars).await?;
     snap["browser"] = Value::String(sess.browser_name.clone());
+    snap["tab_id"] = Value::String(sess.active_target_id.clone());
     Ok(snap)
 }
 
@@ -219,6 +261,25 @@ pub async fn browser_act(args: BrowserActArgs) -> Result<Value, String> {
             wait_for_ready(sess, wait_ms).await?;
             capture_snapshot(sess, args.start_char, max_chars).await
         }
+        "hover" => {
+            let target = args
+                .target
+                .as_deref()
+                .ok_or_else(|| "parameter 'target' wajib diisi untuk action='hover'".to_string())?;
+            let wait_ms = args.wait_ms.unwrap_or(300).min(10_000);
+            do_hover(sess, target, wait_ms).await?;
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
+        "press_key" => {
+            let key = args
+                .text
+                .as_deref()
+                .or(args.target.as_deref())
+                .ok_or_else(|| "parameter 'text' atau 'target' (nama tombol, mis. 'Enter'/'Escape'/'Tab') wajib diisi untuk action='press_key'".to_string())?;
+            let wait_ms = args.wait_ms.unwrap_or(350).min(10_000);
+            do_press_key(sess, key, wait_ms).await?;
+            capture_snapshot(sess, args.start_char, max_chars).await
+        }
         "scroll" => {
             let dir = args
                 .direction
@@ -254,6 +315,77 @@ pub async fn browser_act(args: BrowserActArgs) -> Result<Value, String> {
             sess.drain_events().await;
             capture_snapshot(sess, args.start_char, max_chars).await
         }
+        "tabs" => do_list_tabs(sess).await,
+        "new_tab" => {
+            let url = args
+                .target
+                .as_deref()
+                .or(args.text.as_deref())
+                .unwrap_or("about:blank");
+            let wait_ms = args.wait_ms.unwrap_or(800).min(10_000);
+            do_new_tab(sess, url, wait_ms, args.start_char, max_chars).await
+        }
+        "switch_tab" => {
+            let which = args
+                .target
+                .as_deref()
+                .or(args.text.as_deref())
+                .ok_or_else(|| "parameter 'target' (nomor index/id/URL tab) wajib diisi untuk action='switch_tab'".to_string())?;
+            let wait_ms = args.wait_ms.unwrap_or(200).min(10_000);
+            do_switch_tab(sess, which, wait_ms, args.start_char, max_chars).await
+        }
+        "close_tab" => {
+            let res = do_close_tab(
+                sess,
+                args.target.as_deref().or(args.text.as_deref()),
+                args.start_char,
+                max_chars,
+            )
+            .await?;
+            if res.get("closed_browser").and_then(Value::as_bool) == Some(true) {
+                *guard = None;
+            }
+            Ok(res)
+        }
+        "cookies" => {
+            do_cookies(
+                sess,
+                args.target.as_deref(),
+                args.text.as_deref(),
+                max_chars,
+            )
+            .await
+        }
+        "storage" => {
+            do_storage(
+                sess,
+                args.target.as_deref(),
+                args.text.as_deref(),
+                args.direction.as_deref(),
+                max_chars,
+            )
+            .await
+        }
+        "screenshot" => {
+            let full_page = args
+                .direction
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("full"))
+                || args
+                    .target
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("full"));
+            let custom_path = args.text.as_deref().or_else(|| {
+                args.target
+                    .as_deref()
+                    .filter(|t| !t.eq_ignore_ascii_case("full"))
+            });
+            do_capture_file(sess, CaptureKind::Png { full_page }, custom_path).await
+        }
+        "pdf" => {
+            let custom_path = args.text.as_deref().or(args.target.as_deref());
+            do_capture_file(sess, CaptureKind::Pdf, custom_path).await
+        }
         "network" => {
             sess.drain_events().await;
             let entries: Vec<Value> = sess
@@ -274,8 +406,27 @@ pub async fn browser_act(args: BrowserActArgs) -> Result<Value, String> {
                 "requests": entries,
             }))
         }
+        "console" => {
+            sess.drain_events().await;
+            let entries: Vec<Value> = sess
+                .console_log
+                .iter()
+                .map(|e| json!({ "level": e.level, "text": e.text }))
+                .collect();
+            if args
+                .target
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("clear"))
+            {
+                sess.console_log.clear();
+            }
+            Ok(json!({
+                "count": entries.len(),
+                "entries": entries,
+            }))
+        }
         other => Err(format!(
-            "action '{other}' tidak dikenal (pakai click, type, select, scroll, wait, back, forward, snapshot, network, atau close)"
+            "action '{other}' tidak dikenal (pakai click, type, select, hover, press_key, scroll, wait, back, forward, snapshot, tabs, new_tab, switch_tab, close_tab, cookies, storage, screenshot, pdf, network, console, atau close)"
         )),
     }
 }
@@ -560,6 +711,743 @@ async fn do_history_nav(sess: &mut BrowserSession, forward: bool) -> Result<(), 
     Ok(())
 }
 
+async fn do_hover(sess: &mut BrowserSession, target: &str, wait_ms: u64) -> Result<(), String> {
+    let selector = resolve_target_selector(target)?;
+    let sel_json = serde_json::to_string(&selector).map_err(|e| e.to_string())?;
+    let js = format!(
+        r#"(() => {{
+            const el = document.querySelector({sel_json});
+            if (!el) return {{ ok: false, error: "elemen tidak ditemukan: " + {sel_json} }};
+            el.scrollIntoView({{ block: "center", inline: "center" }});
+            const r = el.getBoundingClientRect();
+            const x = r.left + r.width / 2;
+            const y = r.top + r.height / 2;
+            for (const ev of ["mouseover", "mouseenter", "mousemove"]) {{
+                el.dispatchEvent(new MouseEvent(ev, {{ bubbles: true, cancelable: true, clientX: x, clientY: y }}));
+            }}
+            return {{ ok: true, x, y }};
+        }})()"#
+    );
+    let res = eval_json(sess, &js).await?;
+    if res.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = res
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("gagal mengarahkan kursor ke elemen");
+        return Err(msg.to_string());
+    }
+    let x = res.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+    let y = res.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+    let _ = sess
+        .cdp(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": x, "y": y }),
+        )
+        .await;
+    wait_for_ready(sess, wait_ms).await
+}
+
+struct KeySpec {
+    key: String,
+    code: String,
+    vk: i64,
+    text: Option<String>,
+}
+
+fn resolve_key_spec(raw: &str) -> Result<KeySpec, String> {
+    let t = raw.trim();
+    if t.is_empty() && raw != " " {
+        return Err("nama tombol untuk press_key kosong".into());
+    }
+    let spec = match t.to_ascii_lowercase().as_str() {
+        "enter" | "return" => KeySpec {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            vk: 13,
+            text: Some("\r".into()),
+        },
+        "escape" | "esc" => KeySpec {
+            key: "Escape".into(),
+            code: "Escape".into(),
+            vk: 27,
+            text: None,
+        },
+        "tab" => KeySpec {
+            key: "Tab".into(),
+            code: "Tab".into(),
+            vk: 9,
+            text: None,
+        },
+        "backspace" => KeySpec {
+            key: "Backspace".into(),
+            code: "Backspace".into(),
+            vk: 8,
+            text: None,
+        },
+        "delete" | "del" => KeySpec {
+            key: "Delete".into(),
+            code: "Delete".into(),
+            vk: 46,
+            text: None,
+        },
+        "space" => KeySpec {
+            key: " ".into(),
+            code: "Space".into(),
+            vk: 32,
+            text: Some(" ".into()),
+        },
+        "arrowup" | "up" => KeySpec {
+            key: "ArrowUp".into(),
+            code: "ArrowUp".into(),
+            vk: 38,
+            text: None,
+        },
+        "arrowdown" | "down" => KeySpec {
+            key: "ArrowDown".into(),
+            code: "ArrowDown".into(),
+            vk: 40,
+            text: None,
+        },
+        "arrowleft" | "left" => KeySpec {
+            key: "ArrowLeft".into(),
+            code: "ArrowLeft".into(),
+            vk: 37,
+            text: None,
+        },
+        "arrowright" | "right" => KeySpec {
+            key: "ArrowRight".into(),
+            code: "ArrowRight".into(),
+            vk: 39,
+            text: None,
+        },
+        "home" => KeySpec {
+            key: "Home".into(),
+            code: "Home".into(),
+            vk: 36,
+            text: None,
+        },
+        "end" => KeySpec {
+            key: "End".into(),
+            code: "End".into(),
+            vk: 35,
+            text: None,
+        },
+        "pageup" => KeySpec {
+            key: "PageUp".into(),
+            code: "PageUp".into(),
+            vk: 33,
+            text: None,
+        },
+        "pagedown" => KeySpec {
+            key: "PageDown".into(),
+            code: "PageDown".into(),
+            vk: 34,
+            text: None,
+        },
+        _ if raw == " " => KeySpec {
+            key: " ".into(),
+            code: "Space".into(),
+            vk: 32,
+            text: Some(" ".into()),
+        },
+        _ => {
+            let mut chars = t.chars();
+            let first = chars.next().unwrap();
+            if chars.next().is_some() {
+                return Err(format!(
+                    "tombol '{t}' tidak dikenal (pakai Enter, Escape, Tab, Backspace, Delete, Space, ArrowUp/Down/Left/Right, Home/End, PageUp/PageDown, atau 1 karakter)"
+                ));
+            }
+            let vk = if first.is_ascii() {
+                first.to_ascii_uppercase() as i64
+            } else {
+                0
+            };
+            let code = if first.is_ascii_alphabetic() {
+                format!("Key{}", first.to_ascii_uppercase())
+            } else if first.is_ascii_digit() {
+                format!("Digit{first}")
+            } else {
+                String::new()
+            };
+            KeySpec {
+                key: first.to_string(),
+                code,
+                vk,
+                text: Some(first.to_string()),
+            }
+        }
+    };
+    Ok(spec)
+}
+
+async fn do_press_key(sess: &mut BrowserSession, key_name: &str, wait_ms: u64) -> Result<(), String> {
+    let spec = resolve_key_spec(key_name)?;
+    sess.cdp(
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "rawKeyDown",
+            "key": spec.key,
+            "code": spec.code,
+            "windowsVirtualKeyCode": spec.vk,
+            "nativeVirtualKeyCode": spec.vk,
+        }),
+    )
+    .await?;
+    if let Some(ref ch) = spec.text {
+        sess.cdp(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "char",
+                "text": ch,
+                "unmodifiedText": ch,
+                "key": spec.key,
+                "code": spec.code,
+                "windowsVirtualKeyCode": spec.vk,
+            }),
+        )
+        .await?;
+    }
+    sess.cdp(
+        "Input.dispatchKeyEvent",
+        json!({
+            "type": "keyUp",
+            "key": spec.key,
+            "code": spec.code,
+            "windowsVirtualKeyCode": spec.vk,
+            "nativeVirtualKeyCode": spec.vk,
+        }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = sess.switch_to_new_tab_if_opened().await;
+    wait_for_ready(sess, wait_ms).await
+}
+
+async fn list_tabs(port: u16) -> Result<Vec<TabInfo>, String> {
+    let body = http_get_localhost(port, "/json/list").await?;
+    let Value::Array(arr) = serde_json::from_str::<Value>(&body).map_err(|e| e.to_string())? else {
+        return Err("respons /json/list bukan array".into());
+    };
+    let mut tabs = Vec::new();
+    for item in &arr {
+        if item.get("type").and_then(Value::as_str) != Some("page") {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(ws_url) = item.get("webSocketDebuggerUrl").and_then(Value::as_str) else {
+            continue;
+        };
+        let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+        if url.starts_with("chrome://") || url.starts_with("devtools://") {
+            continue;
+        }
+        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+        tabs.push(TabInfo {
+            index: tabs.len() + 1,
+            id: id.to_string(),
+            title: title.to_string(),
+            url: url.to_string(),
+            ws_url: ws_url.to_string(),
+        });
+    }
+    Ok(tabs)
+}
+
+fn resolve_tab_match<'a>(tabs: &'a [TabInfo], query: &str) -> Result<&'a TabInfo, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("target tab kosong".into());
+    }
+    if let Ok(idx) = q.parse::<usize>() {
+        if idx >= 1 && idx <= tabs.len() {
+            return Ok(&tabs[idx - 1]);
+        }
+    }
+    let q_low = q.to_ascii_lowercase();
+    if let Some(exact) = tabs.iter().find(|t| t.id.eq_ignore_ascii_case(q)) {
+        return Ok(exact);
+    }
+    let prefix_matches: Vec<&TabInfo> = tabs
+        .iter()
+        .filter(|t| t.id.to_ascii_lowercase().starts_with(&q_low))
+        .collect();
+    if prefix_matches.len() == 1 {
+        return Ok(prefix_matches[0]);
+    }
+    if let Some(sub) = tabs
+        .iter()
+        .find(|t| t.url.to_ascii_lowercase().contains(&q_low) || t.title.to_ascii_lowercase().contains(&q_low))
+    {
+        return Ok(sub);
+    }
+    let valid: Vec<String> = tabs
+        .iter()
+        .map(|t| format!("[{}] {}", t.index, t.url))
+        .collect();
+    Err(format!(
+        "tab '{q}' tidak ditemukan (tab tersedia: {})",
+        valid.join(", ")
+    ))
+}
+
+fn sort_tabs_by_known_order(tabs: &mut Vec<TabInfo>, known_order: &mut Vec<String>) {
+    known_order.retain(|id| tabs.iter().any(|t| &t.id == id));
+    for t in &*tabs {
+        if !known_order.iter().any(|id| id == &t.id) {
+            known_order.push(t.id.clone());
+        }
+    }
+    tabs.sort_by_key(|t| {
+        known_order
+            .iter()
+            .position(|id| id == &t.id)
+            .unwrap_or(usize::MAX)
+    });
+    for (i, t) in tabs.iter_mut().enumerate() {
+        t.index = i + 1;
+    }
+}
+
+async fn list_tabs_ordered(sess: &mut BrowserSession) -> Result<Vec<TabInfo>, String> {
+    let mut tabs = list_tabs(sess.debug_port).await?;
+    sort_tabs_by_known_order(&mut tabs, &mut sess.known_target_ids);
+    Ok(tabs)
+}
+
+async fn do_list_tabs(sess: &mut BrowserSession) -> Result<Value, String> {
+    let tabs = list_tabs_ordered(sess).await?;
+    let list: Vec<Value> = tabs
+        .iter()
+        .map(|t| {
+            json!({
+                "index": t.index,
+                "id": t.id,
+                "active": t.id == sess.active_target_id,
+                "title": t.title,
+                "url": t.url,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "count": list.len(),
+        "active_target": sess.active_target_id,
+        "tabs": list,
+    }))
+}
+
+async fn do_new_tab(
+    sess: &mut BrowserSession,
+    raw_url: &str,
+    wait_ms: u64,
+    start_char: usize,
+    max_chars: usize,
+) -> Result<Value, String> {
+    let target_url = if raw_url.trim().is_empty() || raw_url.trim().eq_ignore_ascii_case("about:blank") {
+        "about:blank".to_string()
+    } else {
+        normalize_url(raw_url)?
+    };
+
+    let created = sess
+        .cdp("Target.createTarget", json!({ "url": "about:blank" }))
+        .await?;
+    let tid = created
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Target.createTarget tidak mengembalikan targetId".to_string())?
+        .to_string();
+
+    let mut ws_url: Option<String> = None;
+    for _ in 0..25 {
+        if let Ok(tabs) = list_tabs(sess.debug_port).await {
+            if let Some(t) = tabs.into_iter().find(|t| t.id == tid) {
+                ws_url = Some(t.ws_url);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let ws_url = ws_url.ok_or_else(|| format!("timeout menemukan WebSocket untuk tab baru {tid}"))?;
+
+    let _ = sess
+        .cdp("Target.activateTarget", json!({ "targetId": tid }))
+        .await;
+    sess.attach_to_target(&tid, &ws_url).await?;
+    sess.last_dialog = None;
+
+    if target_url != "about:blank" {
+        let nav = sess
+            .cdp("Page.navigate", json!({ "url": target_url }))
+            .await?;
+        if let Some(err) = nav.get("errorText").and_then(Value::as_str) {
+            if !err.is_empty() {
+                return Err(format!("navigasi gagal ({err}) untuk {target_url}"));
+            }
+        }
+        wait_for_ready(sess, wait_ms).await?;
+    }
+    let mut snap = capture_snapshot(sess, start_char, max_chars).await?;
+    snap["tab_id"] = Value::String(tid);
+    Ok(snap)
+}
+
+async fn do_switch_tab(
+    sess: &mut BrowserSession,
+    which: &str,
+    wait_ms: u64,
+    start_char: usize,
+    max_chars: usize,
+) -> Result<Value, String> {
+    let tabs = list_tabs_ordered(sess).await?;
+    let matched = resolve_tab_match(&tabs, which)?.clone();
+    if matched.id != sess.active_target_id {
+        let _ = sess
+            .cdp("Target.activateTarget", json!({ "targetId": matched.id }))
+            .await;
+        sess.attach_to_target(&matched.id, &matched.ws_url).await?;
+        sess.last_dialog = None;
+    }
+    if wait_ms > 0 {
+        wait_for_ready(sess, wait_ms).await?;
+    }
+    let mut snap = capture_snapshot(sess, start_char, max_chars).await?;
+    snap["tab_id"] = Value::String(matched.id);
+    Ok(snap)
+}
+
+async fn do_close_tab(
+    sess: &mut BrowserSession,
+    which: Option<&str>,
+    start_char: usize,
+    max_chars: usize,
+) -> Result<Value, String> {
+    let tabs = list_tabs_ordered(sess).await?;
+    let target = match which.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => resolve_tab_match(&tabs, q)?.clone(),
+        None => tabs
+            .iter()
+            .find(|t| t.id == sess.active_target_id)
+            .or_else(|| tabs.first())
+            .cloned()
+            .ok_or_else(|| "tidak ada tab aktif untuk ditutup".to_string())?,
+    };
+
+    let remaining: Vec<TabInfo> = tabs.into_iter().filter(|t| t.id != target.id).collect();
+    if remaining.is_empty() {
+        return Ok(json!({
+            "closed_tab": target.id,
+            "closed_browser": true,
+            "remaining_tabs": 0,
+        }));
+    }
+
+    if target.id == sess.active_target_id {
+        let next = &remaining[0];
+        let _ = sess
+            .cdp("Target.activateTarget", json!({ "targetId": next.id }))
+            .await;
+        sess.attach_to_target(&next.id, &next.ws_url).await?;
+    }
+
+    sess.cdp("Target.closeTarget", json!({ "targetId": target.id }))
+        .await?;
+    sess.known_target_ids.retain(|id| id != &target.id);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut snap = capture_snapshot(sess, start_char, max_chars).await?;
+    snap["closed_tab"] = Value::String(target.id);
+    snap["tab_id"] = Value::String(sess.active_target_id.clone());
+    snap["remaining_tabs"] = json!(remaining.len());
+    Ok(snap)
+}
+
+fn parse_cookie_input(raw: &str, default_url: &str) -> Result<Value, String> {
+    let t = raw.trim();
+    if t.starts_with('{') {
+        let mut obj: serde_json::Map<String, Value> =
+            serde_json::from_str(t).map_err(|e| format!("JSON cookie tidak valid: {e}"))?;
+        let name_ok = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !name_ok || !obj.get("value").is_some_and(Value::is_string) {
+            return Err("JSON cookie wajib punya field string 'name' dan 'value'".into());
+        }
+        if !obj.contains_key("url") && !obj.contains_key("domain") && default_url.starts_with("http")
+        {
+            obj.insert("url".into(), Value::String(default_url.to_string()));
+        }
+        return Ok(Value::Object(obj));
+    }
+
+    let Some((name, val)) = t.split_once('=') else {
+        return Err("format cookie harus 'nama=nilai' atau objek JSON cookie".into());
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("nama cookie tidak boleh kosong".into());
+    }
+    if !default_url.starts_with("http") {
+        return Err("buka URL http/https dulu atau sertakan field 'url'/'domain' di JSON cookie".into());
+    }
+    Ok(json!({
+        "name": name,
+        "value": val.trim(),
+        "url": default_url,
+    }))
+}
+
+async fn do_cookies(
+    sess: &mut BrowserSession,
+    target: Option<&str>,
+    text: Option<&str>,
+    max_chars: usize,
+) -> Result<Value, String> {
+    let tgt = target.map(str::trim).unwrap_or("");
+    if tgt.eq_ignore_ascii_case("clear") {
+        sess.cdp("Network.clearBrowserCookies", json!({})).await?;
+        return Ok(json!({ "cleared": true }));
+    }
+
+    let current_url = eval_json(sess, "location.href || ''")
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+
+    if tgt.eq_ignore_ascii_case("delete") {
+        let name = text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "parameter 'text' (nama cookie) wajib diisi saat target='delete'".to_string())?;
+        if !current_url.starts_with("http") {
+            return Err("tidak ada URL http/https aktif untuk menghapus cookie".into());
+        }
+        sess.cdp(
+            "Network.deleteCookies",
+            json!({ "name": name, "url": current_url }),
+        )
+        .await?;
+        return Ok(json!({ "deleted": name, "url": current_url }));
+    }
+
+    if let Some(raw_cookie) = text.map(str::trim).filter(|s| !s.is_empty()) {
+        let params = parse_cookie_input(raw_cookie, &current_url)?;
+        let res = sess.cdp("Network.setCookie", params).await?;
+        let success = res.get("success").and_then(Value::as_bool).unwrap_or(false);
+        return Ok(json!({ "set": true, "success": success }));
+    }
+
+    let current_host = eval_json(sess, "location.hostname || ''")
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+
+    let all = sess.cdp("Network.getAllCookies", json!({})).await?;
+    let filter_low = if tgt.eq_ignore_ascii_case("current") {
+        current_host.to_ascii_lowercase()
+    } else {
+        tgt.to_ascii_lowercase()
+    };
+
+    let mut cookies = Vec::new();
+    let mut total_matching = 0usize;
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+
+    if let Some(arr) = all.get("cookies").and_then(Value::as_array) {
+        for c in arr {
+            let domain = c.get("domain").and_then(Value::as_str).unwrap_or("");
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+            if !filter_low.is_empty() {
+                let d_low = domain.trim_start_matches('.').to_ascii_lowercase();
+                let n_low = name.to_ascii_lowercase();
+                let host_match = filter_low == d_low || filter_low.ends_with(&format!(".{d_low}"));
+                let sub_match = d_low.contains(&filter_low) || n_low.contains(&filter_low);
+                if !(host_match || sub_match) {
+                    continue;
+                }
+            }
+            total_matching += 1;
+            let entry = json!({
+                "name": name,
+                "value": c.get("value").and_then(Value::as_str).unwrap_or(""),
+                "domain": domain,
+                "path": c.get("path").and_then(Value::as_str).unwrap_or("/"),
+                "httpOnly": c.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
+                "secure": c.get("secure").and_then(Value::as_bool).unwrap_or(false),
+                "sameSite": c.get("sameSite"),
+                "expires": c.get("expires"),
+            });
+            let est = entry.to_string().len();
+            if !cookies.is_empty() && used_chars + est > max_chars {
+                truncated = true;
+                continue;
+            }
+            used_chars += est;
+            cookies.push(entry);
+        }
+    }
+
+    Ok(json!({
+        "url": current_url,
+        "count": cookies.len(),
+        "total_matching": total_matching,
+        "truncated": truncated,
+        "cookies": cookies,
+    }))
+}
+
+async fn do_storage(
+    sess: &mut BrowserSession,
+    target: Option<&str>,
+    text: Option<&str>,
+    direction: Option<&str>,
+    max_chars: usize,
+) -> Result<Value, String> {
+    let scope = match direction.map(|d| d.trim().to_ascii_lowercase()).as_deref() {
+        Some("session") => "session",
+        Some("local") => "local",
+        _ => "both",
+    };
+    let tgt = target.map(str::trim).unwrap_or("");
+    let tgt_json = serde_json::to_string(tgt).map_err(|e| e.to_string())?;
+    let val_json = serde_json::to_string(text.unwrap_or("")).map_err(|e| e.to_string())?;
+    let has_text = text.is_some();
+
+    let js = format!(
+        r#"(() => {{
+            try {{
+                const dump = (st) => {{
+                    const out = {{}};
+                    for (let i = 0; i < st.length; i++) {{
+                        const k = st.key(i);
+                        out[k] = st.getItem(k);
+                    }}
+                    return out;
+                }};
+                const mode = {scope_json};
+                const tgt = {tgt_json};
+                const val = {val_json};
+                const hasText = {has_text};
+                const storeObj = mode === "session" ? window.sessionStorage : window.localStorage;
+                if (tgt.toLowerCase() === "clear") {{
+                    if (mode === "session" || mode === "both") window.sessionStorage.clear();
+                    if (mode === "local" || mode === "both") window.localStorage.clear();
+                    return {{ cleared: mode, origin: location.origin }};
+                }}
+                if (tgt.toLowerCase() === "delete" && hasText && val) {{
+                    storeObj.removeItem(val);
+                    return {{ deleted: val, scope: mode === "session" ? "sessionStorage" : "localStorage", origin: location.origin }};
+                }}
+                if (tgt && hasText) {{
+                    storeObj.setItem(tgt, val);
+                    return {{ set: tgt, scope: mode === "session" ? "sessionStorage" : "localStorage", origin: location.origin }};
+                }}
+                const res = {{ origin: location.origin }};
+                if (mode === "local" || mode === "both") res.localStorage = dump(window.localStorage);
+                if (mode === "session" || mode === "both") res.sessionStorage = dump(window.sessionStorage);
+                return res;
+            }} catch (e) {{
+                return {{ _err: (e && e.message) ? e.message : String(e) }};
+            }}
+        }})()"#,
+        scope_json = serde_json::to_string(scope).unwrap(),
+    );
+
+    let val = eval_json(sess, &js).await?;
+    if let Some(err) = val.get("_err").and_then(Value::as_str) {
+        return Err(format!("storage tidak dapat diakses pada halaman ini: {err}"));
+    }
+    let serialized = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+    if serialized.chars().count() > max_chars {
+        let cut: String = serialized.chars().take(max_chars).collect();
+        Ok(json!({
+            "truncated": true,
+            "preview": format!("{cut}\n[... terpotong pada {max_chars} karakter dari {} ...]", serialized.chars().count()),
+        }))
+    } else {
+        Ok(val)
+    }
+}
+
+enum CaptureKind {
+    Png { full_page: bool },
+    Pdf,
+}
+
+async fn do_capture_file(
+    sess: &mut BrowserSession,
+    kind: CaptureKind,
+    custom_path: Option<&str>,
+) -> Result<Value, String> {
+    let (cdp_method, params, fmt, ext) = match kind {
+        CaptureKind::Png { full_page } => (
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "fromSurface": true,
+                "captureBeyondViewport": full_page,
+            }),
+            "png",
+            "png",
+        ),
+        CaptureKind::Pdf => (
+            "Page.printToPDF",
+            json!({
+                "printBackground": true,
+                "preferCSSPageSize": true,
+            }),
+            "pdf",
+            "pdf",
+        ),
+    };
+
+    let res = sess.cdp(cdp_method, params).await?;
+    let b64 = res
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("CDP {cdp_method} tidak mengembalikan data base64"))?;
+    let bytes = base64_decode(b64)?;
+
+    let out_path = match custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let seq = ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir().join(format!("anvil_{fmt}_{}_{seq}.{ext}", std::process::id()))
+        }
+    };
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("gagal membuat folder '{}': {e}", parent.display()))?;
+    }
+    std::fs::write(&out_path, &bytes)
+        .map_err(|e| format!("gagal menulis file '{}': {e}", out_path.display()))?;
+
+    let meta = eval_json(
+        sess,
+        "({ url: location.href || '', title: document.title || '' })",
+    )
+    .await
+    .unwrap_or(Value::Null);
+
+    let mut out = json!({
+        "path": out_path.to_string_lossy(),
+        "format": fmt,
+        "bytes": bytes.len(),
+        "url": meta.get("url").and_then(Value::as_str).unwrap_or(""),
+        "title": meta.get("title").and_then(Value::as_str).unwrap_or(""),
+    });
+    if let CaptureKind::Png { full_page } = kind {
+        out["full_page"] = Value::Bool(full_page);
+    }
+    Ok(out)
+}
+
 fn resolve_target_selector(target: &str) -> Result<String, String> {
     let t = target.trim();
     if t.is_empty() {
@@ -639,7 +1527,7 @@ async fn capture_snapshot(
             }};
             const elements = [];
             const candidates = document.querySelectorAll(
-                "a[href], button, input:not([type=hidden]), textarea, select, [role=button], [role=link], [contenteditable=true]"
+                "a[href], button, input:not([type=hidden]), textarea, select, [role=button], [role=link], [role=textbox], [role=tab], [role=menuitem], [role=checkbox], [role=switch], [contenteditable=true]"
             );
             let nextId = 1;
             for (const el of candidates) {{
@@ -654,8 +1542,14 @@ async fn capture_snapshot(
                 if (name) item.name = name.slice(0, 60);
                 const ph = el.getAttribute("placeholder") || "";
                 if (ph) item.placeholder = ph.slice(0, 60);
-                const label = (el.innerText || el.value || "").replace(/\s+/g, " ").trim();
+                const label = (el.innerText || "").replace(/\s+/g, " ").trim();
                 if (label) item.text = label.slice(0, 90);
+                if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {{
+                    item.checked = Boolean(el.checked);
+                }} else if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) && el.type !== "password") {{
+                    const val = String(el.value || "").replace(/\s+/g, " ").trim();
+                    if (val) item.value = val.slice(0, 60);
+                }}
                 if (tag === "a" && el.href) item.href = String(el.href).slice(0, 200);
                 elements.push(item);
             }}
@@ -806,6 +1700,64 @@ impl BrowserSession {
                     entry.mime_type = mime;
                 }
             }
+            "Runtime.consoleAPICalled" => {
+                let level = params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("log")
+                    .to_string();
+                let text = params
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|a| {
+                                if let Some(v) = a.get("value") {
+                                    match v {
+                                        Value::String(s) => s.clone(),
+                                        other => other.to_string(),
+                                    }
+                                } else if let Some(d) = a.get("description").and_then(Value::as_str) {
+                                    d.to_string()
+                                } else {
+                                    a.get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("?")
+                                        .to_string()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let trimmed: String = text.chars().take(400).collect();
+                if self.console_log.len() >= MAX_CONSOLE_LOG {
+                    self.console_log.pop_front();
+                }
+                self.console_log.push_back(ConsoleEntry {
+                    level,
+                    text: trimmed,
+                });
+            }
+            "Runtime.exceptionThrown" => {
+                let details = params.get("exceptionDetails").unwrap_or(&Value::Null);
+                let text = details
+                    .get("exception")
+                    .and_then(|e| e.get("description").or_else(|| e.get("value")))
+                    .and_then(Value::as_str)
+                    .or_else(|| details.get("text").and_then(Value::as_str))
+                    .unwrap_or("uncaught exception")
+                    .chars()
+                    .take(400)
+                    .collect();
+                if self.console_log.len() >= MAX_CONSOLE_LOG {
+                    self.console_log.pop_front();
+                }
+                self.console_log.push_back(ConsoleEntry {
+                    level: "exception".into(),
+                    text,
+                });
+            }
             _ => {}
         }
     }
@@ -825,31 +1777,24 @@ impl BrowserSession {
         }
     }
 
-    async fn switch_to_new_tab_if_opened(&mut self) -> Result<bool, String> {
-        let body = http_get_localhost(self.debug_port, "/json/list").await?;
-        let Value::Array(arr) = serde_json::from_str::<Value>(&body).map_err(|e| e.to_string())?
-        else {
-            return Ok(false);
-        };
+    async fn attach_to_target(&mut self, tid: &str, ws_url: &str) -> Result<(), String> {
+        let new_ws = WsClient::connect_url(ws_url).await?;
+        self.ws = new_ws;
+        self.active_target_id = tid.to_string();
+        if !self.known_target_ids.iter().any(|k| k == tid) {
+            self.known_target_ids.push(tid.to_string());
+        }
+        self.cdp("Page.enable", json!({})).await?;
+        self.cdp("Runtime.enable", json!({})).await?;
+        let _ = self.cdp("Network.enable", json!({})).await;
+        Ok(())
+    }
 
-        for item in &arr {
-            if item.get("type").and_then(Value::as_str) != Some("page") {
-                continue;
-            }
-            let Some(tid) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let url = item.get("url").and_then(Value::as_str).unwrap_or("");
-            if !self.known_target_ids.iter().any(|k| k == tid) && !url.starts_with("chrome://") {
-                let Some(ws_url) = item.get("webSocketDebuggerUrl").and_then(Value::as_str) else {
-                    continue;
-                };
-                self.known_target_ids.push(tid.to_string());
-                let new_ws = WsClient::connect_url(ws_url).await?;
-                self.ws = new_ws;
-                self.cdp("Page.enable", json!({})).await?;
-                self.cdp("Runtime.enable", json!({})).await?;
-                let _ = self.cdp("Network.enable", json!({})).await;
+    async fn switch_to_new_tab_if_opened(&mut self) -> Result<bool, String> {
+        let tabs = list_tabs(self.debug_port).await?;
+        for t in tabs {
+            if !self.known_target_ids.iter().any(|k| k == &t.id) {
+                self.attach_to_target(&t.id, &t.ws_url).await?;
                 return Ok(true);
             }
         }
@@ -988,11 +1933,13 @@ async fn launch_new_session() -> Result<BrowserSession, String> {
         child,
         profile_dir,
         debug_port: port,
+        active_target_id: target_id.clone(),
         known_target_ids: vec![target_id],
         ws,
         next_id: 0,
         browser_name,
         net_log: VecDeque::with_capacity(MAX_NET_LOG),
+        console_log: VecDeque::with_capacity(MAX_CONSOLE_LOG),
         last_dialog: None,
     };
 
@@ -1449,6 +2396,35 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for c in s.bytes() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c == b'=' {
+            break;
+        }
+        let v: u32 = match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a' + 26) as u32,
+            b'0'..=b'9' => (c - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("karakter base64 tidak valid: {}", c as char)),
+        };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,12 +2440,86 @@ mod tests {
     }
 
     #[test]
-    fn base64_encode_standar() {
+    fn base64_encode_dan_decode_roundtrip() {
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+
+        for raw in [b"".as_slice(), b"f", b"fo", b"foo", b"hello world", &[0u8, 255, 137, 80, 78, 71]] {
+            let enc = base64_encode(raw);
+            assert_eq!(base64_decode(&enc).unwrap(), raw);
+        }
+        assert_eq!(base64_decode("aGVs\nbG8g d29ybGQ=").unwrap(), b"hello world");
+        assert!(base64_decode("invalid$base64").is_err());
+    }
+
+    #[test]
+    fn resolve_tab_dan_parse_cookie_serta_key_spec() {
+        let tabs = vec![
+            TabInfo {
+                index: 1,
+                id: "AAA111".into(),
+                title: "Docs Rust".into(),
+                url: "https://doc.rust-lang.org/".into(),
+                ws_url: "ws://127.0.0.1:1/a".into(),
+            },
+            TabInfo {
+                index: 2,
+                id: "BBB222".into(),
+                title: "GitHub".into(),
+                url: "https://github.com/".into(),
+                ws_url: "ws://127.0.0.1:1/b".into(),
+            },
+        ];
+        let mut reversed = vec![
+            TabInfo {
+                index: 1,
+                id: "BBB222".into(),
+                title: "GitHub".into(),
+                url: "https://github.com/".into(),
+                ws_url: "ws://127.0.0.1:1/b".into(),
+            },
+            TabInfo {
+                index: 2,
+                id: "AAA111".into(),
+                title: "Docs Rust".into(),
+                url: "https://doc.rust-lang.org/".into(),
+                ws_url: "ws://127.0.0.1:1/a".into(),
+            },
+        ];
+        let mut known = vec!["AAA111".into(), "BBB222".into(), "GONE999".into()];
+        sort_tabs_by_known_order(&mut reversed, &mut known);
+        assert_eq!(known, vec!["AAA111", "BBB222"]);
+        assert_eq!((reversed[0].index, reversed[0].id.as_str()), (1, "AAA111"));
+        assert_eq!((reversed[1].index, reversed[1].id.as_str()), (2, "BBB222"));
+
+        assert_eq!(resolve_tab_match(&tabs, "2").unwrap().id, "BBB222");
+        assert_eq!(resolve_tab_match(&tabs, "aaa").unwrap().id, "AAA111");
+        assert_eq!(resolve_tab_match(&tabs, "github").unwrap().index, 2);
+        assert!(resolve_tab_match(&tabs, "tidak-ada").is_err());
+
+        let c1 = parse_cookie_input("sid=abc=123", "https://example.com/app").unwrap();
+        assert_eq!(c1["name"], "sid");
+        assert_eq!(c1["value"], "abc=123");
+        assert_eq!(c1["url"], "https://example.com/app");
+
+        let c2 = parse_cookie_input(
+            r#"{"name":"tok","value":"v","domain":".example.com","httpOnly":true}"#,
+            "https://example.com/",
+        )
+        .unwrap();
+        assert_eq!(c2["httpOnly"], true);
+        assert!(c2.get("url").is_none());
+        assert!(parse_cookie_input("=no-name", "https://example.com/").is_err());
+
+        let k_enter = resolve_key_spec("Enter").unwrap();
+        assert_eq!(k_enter.vk, 13);
+        assert_eq!(k_enter.text.as_deref(), Some("\r"));
+        assert_eq!(resolve_key_spec("esc").unwrap().code, "Escape");
+        assert_eq!(resolve_key_spec("a").unwrap().code, "KeyA");
+        assert!(resolve_key_spec("UnknownKeyName").is_err());
     }
 
     #[test]

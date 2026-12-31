@@ -178,6 +178,50 @@ fn is_ddg_challenge(raw: &Raw) -> bool {
 
 // ---------------------------------------------------------------- tool 1: web_search
 
+async fn curl_search_get(
+    url: String,
+    ua: &'static str,
+    accept: &'static str,
+    cookie_jar: Option<String>,
+) -> Result<Raw, String> {
+    let accept_hdr = format!("Accept: {accept}");
+    tokio::task::spawn_blocking(move || {
+        let mut args: Vec<String> = vec![
+            "-sL".into(),
+            "--compressed".into(),
+            "--proto".into(),
+            "=http,https".into(),
+            "--proto-redir".into(),
+            "=http,https".into(),
+            "--max-redirs".into(),
+            "5".into(),
+            "--connect-timeout".into(),
+            "10".into(),
+            "--max-time".into(),
+            SEARCH_TIMEOUT.into(),
+            "-A".into(),
+            ua.into(),
+            "-H".into(),
+            accept_hdr,
+            "-H".into(),
+            "Accept-Language: en-US,en;q=0.9,id;q=0.8".into(),
+        ];
+        if let Some(jar) = cookie_jar {
+            args.push("-c".into());
+            args.push(jar.clone());
+            args.push("-b".into());
+            args.push(jar);
+        }
+        args.push("-w".into());
+        args.push(TAIL_FLAG.into());
+        args.push(url);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        curl(&refs)
+    })
+    .await
+    .map_err(|e| format!("task: {e}"))?
+}
+
 pub async fn web_search(query: &str, limit: usize) -> Result<serde_json::Value, String> {
     let q = query.trim();
     if q.is_empty() {
@@ -190,34 +234,8 @@ pub async fn web_search(query: &str, limit: usize) -> Result<serde_json::Value, 
 
     // 1) DuckDuckGo Lite: markup paling bersih dan cepat.
     let lite_url = format!("https://lite.duckduckgo.com/lite/?q={eq}");
-    match tokio::task::spawn_blocking(move || {
-        curl(&[
-            "-sL",
-            "--compressed",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-redirs",
-            "5",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            SEARCH_TIMEOUT,
-            "-A",
-            UA_SAFARI,
-            "-H",
-            &format!("Accept: {ACCEPT_HTML}"),
-            "-H",
-            "Accept-Language: en-US,en;q=0.9,id;q=0.8",
-            "-w",
-            TAIL_FLAG,
-            &lite_url,
-        ])
-    })
-    .await
-    {
-        Ok(Ok(raw)) => {
+    match curl_search_get(lite_url.clone(), UA_SAFARI, ACCEPT_HTML, None).await {
+        Ok(raw) => {
             if is_ddg_challenge(&raw) {
                 attempts.push(format!(
                     "duckduckgo-lite: status {} (bot/anomaly challenge, {} byte)",
@@ -234,8 +252,7 @@ pub async fn web_search(query: &str, limit: usize) -> Result<serde_json::Value, 
                 ));
             }
         }
-        Ok(Err(e)) => attempts.push(format!("duckduckgo-lite: {e}")),
-        Err(e) => attempts.push(format!("duckduckgo-lite: task {e}")),
+        Err(e) => attempts.push(format!("duckduckgo-lite: {e}")),
     }
 
     // 2) DuckDuckGo HTML dengan cookie jar unik per permintaan (aman untuk panggilan paralel).
@@ -243,39 +260,8 @@ pub async fn web_search(query: &str, limit: usize) -> Result<serde_json::Value, 
     let jar_s = jar_guard.0.to_string_lossy().to_string();
     let html_url = format!("https://html.duckduckgo.com/html/?q={eq}");
     for pass in 1..=2 {
-        let (jar_s2, url) = (jar_s.clone(), html_url.clone());
-        match tokio::task::spawn_blocking(move || {
-            curl(&[
-                "-sL",
-                "--compressed",
-                "--proto",
-                "=http,https",
-                "--proto-redir",
-                "=http,https",
-                "--max-redirs",
-                "5",
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                SEARCH_TIMEOUT,
-                "-A",
-                UA_CHROME,
-                "-H",
-                &format!("Accept: {ACCEPT_HTML}"),
-                "-H",
-                "Accept-Language: en-US,en;q=0.9,id;q=0.8",
-                "-c",
-                &jar_s2,
-                "-b",
-                &jar_s2,
-                "-w",
-                TAIL_FLAG,
-                &url,
-            ])
-        })
-        .await
-        {
-            Ok(Ok(raw)) => {
+        match curl_search_get(html_url.clone(), UA_CHROME, ACCEPT_HTML, Some(jar_s.clone())).await {
+            Ok(raw) => {
                 if is_ddg_challenge(&raw) {
                     attempts.push(format!(
                         "duckduckgo-html pass{pass}: status {} (bot/anomaly challenge, {} byte)",
@@ -292,42 +278,15 @@ pub async fn web_search(query: &str, limit: usize) -> Result<serde_json::Value, 
                     raw.status, raw.body_bytes_len
                 ));
             }
-            Ok(Err(e)) => attempts.push(format!("duckduckgo-html pass{pass}: {e}")),
-            Err(e) => attempts.push(format!("duckduckgo-html pass{pass}: task {e}")),
+            Err(e) => attempts.push(format!("duckduckgo-html pass{pass}: {e}")),
         }
     }
     drop(jar_guard);
 
-    // 3) Bing sebagai cadangan terakhir.
+    // 3) Bing HTML sebagai cadangan ke-3.
     let bing_url = format!("https://www.bing.com/search?q={eq}");
-    match tokio::task::spawn_blocking(move || {
-        curl(&[
-            "-sL",
-            "--compressed",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-redirs",
-            "5",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            SEARCH_TIMEOUT,
-            "-A",
-            UA_CHROME,
-            "-H",
-            &format!("Accept: {ACCEPT_HTML}"),
-            "-H",
-            "Accept-Language: en-US,en;q=0.9,id;q=0.8",
-            "-w",
-            TAIL_FLAG,
-            &bing_url,
-        ])
-    })
-    .await
-    {
-        Ok(Ok(raw)) => {
+    match curl_search_get(bing_url, UA_CHROME, ACCEPT_HTML, None).await {
+        Ok(raw) => {
             let hits = parse_bing(&raw.body);
             if !hits.is_empty() {
                 return Ok(search_json(q, "bing", &hits, limit, &attempts));
@@ -337,8 +296,35 @@ pub async fn web_search(query: &str, limit: usize) -> Result<serde_json::Value, 
                 raw.status, raw.body_bytes_len
             ));
         }
-        Ok(Err(e)) => attempts.push(format!("bing: {e}")),
-        Err(e) => attempts.push(format!("bing: task {e}")),
+        Err(e) => attempts.push(format!("bing: {e}")),
+    }
+
+    // 4) Bing RSS: payload ringan XML dengan link langsung tanpa redirect ck/a.
+    let bing_rss_url = format!("https://www.bing.com/search?q={eq}&format=rss");
+    match curl_search_get(bing_rss_url, UA_CHROME, "application/rss+xml,application/xml,text/xml,*/*;q=0.8", None).await {
+        Ok(raw) => {
+            let hits = parse_bing_rss(&raw.body);
+            if !hits.is_empty() {
+                return Ok(search_json(q, "bing-rss", &hits, limit, &attempts));
+            }
+            attempts.push(format!(
+                "bing-rss: status {} tanpa hasil ({} byte)",
+                raw.status, raw.body_bytes_len
+            ));
+        }
+        Err(e) => attempts.push(format!("bing-rss: {e}")),
+    }
+
+    // 5) Cadangan darurat lewat Chrome/Edge headless jika semua jalur curl terblokir.
+    match crate::browser::oneshot_render(&lite_url, 900).await {
+        Ok(rendered) => {
+            let hits = parse_ddg_lite(&rendered.html);
+            if !hits.is_empty() {
+                return Ok(search_json(q, "duckduckgo-browser", &hits, limit, &attempts));
+            }
+            attempts.push("duckduckgo-browser: halaman ter-render tanpa hasil yang bisa diparse".into());
+        }
+        Err(e) => attempts.push(format!("duckduckgo-browser: {e}")),
     }
 
     Err(format!(
@@ -464,12 +450,20 @@ pub async fn fetch_url_opts(
 
     let ctype_lower = raw.ctype.to_ascii_lowercase();
     let trimmed_lower = raw.body.trim_start().to_ascii_lowercase();
+    let looks_xml_feed = (ctype_lower.contains("xml")
+        || ctype_lower.contains("rss")
+        || ctype_lower.contains("atom"))
+        && !ctype_lower.contains("xhtml");
+    let looks_json_body = (trimmed_lower.starts_with('{') || trimmed_lower.starts_with('['))
+        && serde_json::from_str::<serde_json::Value>(&raw.body).is_ok();
     let is_plain_format = ctype_lower.contains("json")
         || ctype_lower.contains("javascript")
         || ctype_lower.contains("text/plain")
         || ctype_lower.contains("markdown")
         || ctype_lower.contains("yaml")
-        || ctype_lower.contains("csv");
+        || ctype_lower.contains("csv")
+        || looks_xml_feed
+        || looks_json_body;
     let is_html = !is_plain_format
         && (ctype_lower.contains("html")
             || ctype_lower.contains("xhtml")
@@ -2130,6 +2124,53 @@ fn clean_bing_url(href: &str) -> String {
     h.to_string()
 }
 
+// ---- parser Bing RSS: <item><title>...</title><link>https://...</link><description>...</description></item>
+
+fn xml_field_text(block: &str, tag: &str) -> String {
+    let Some(raw) = extract_tag_inner(block, tag) else {
+        return String::new();
+    };
+    let trimmed = raw.trim();
+    let unwrapped = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(trimmed);
+    collapse_ws(&html_to_text(&decode_entities(unwrapped)))
+}
+
+fn parse_bing_rss(xml: &str) -> Vec<Hit> {
+    let lower = xml.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    let mut seen_urls: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(rel) = lower[pos..].find("<item>") {
+        let start = pos + rel + "<item>".len();
+        let Some(end_rel) = lower[start..].find("</item>") else {
+            break;
+        };
+        let block = &xml[start..start + end_rel];
+        pos = start + end_rel + "</item>".len();
+
+        let url = xml_field_text(block, "link");
+        if !url.starts_with("http") || is_ad_url(&url) || seen_urls.iter().any(|u| u == &url) {
+            continue;
+        }
+        let title = xml_field_text(block, "title");
+        if title.is_empty() {
+            continue;
+        }
+        let snippet = truncate_with_ellipsis(&xml_field_text(block, "description"), 320);
+        seen_urls.push(url.clone());
+        hits.push(Hit {
+            title,
+            url,
+            snippet,
+        });
+    }
+    hits
+}
+
 /// Dekode Base64 standar (+/) maupun Base64URL (-_), dengan atau tanpa padding '='.
 fn base64_decode(s: &str) -> Option<String> {
     let mut acc: u32 = 0;
@@ -2370,5 +2411,33 @@ mod tests {
         let links = extract_links(nav_heavy, "https://site.test/", 2);
         assert_eq!(links[0]["url"], "https://site.test/artikel");
         assert_eq!(links[1]["url"], "https://site.test/n1");
+    }
+
+    #[test]
+    fn parse_bing_rss_ambil_item_cdata_dan_hindari_duplikat() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0"><channel>
+          <title>Bing: rust</title>
+          <item>
+            <title><![CDATA[Rust Programming &amp; Async]]></title>
+            <link>https://rust-lang.org/</link>
+            <description>Fast &amp; reliable language.</description>
+          </item>
+          <item>
+            <title>Duplicate</title>
+            <link>https://rust-lang.org/</link>
+            <description>Should skip</description>
+          </item>
+          <item>
+            <title>Ad Skip</title>
+            <link>https://duckduckgo.com/y.js?ad_domain=foo</link>
+            <description>Ad</description>
+          </item>
+        </channel></rss>"#;
+        let hits = parse_bing_rss(xml);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Rust Programming & Async");
+        assert_eq!(hits[0].url, "https://rust-lang.org/");
+        assert_eq!(hits[0].snippet, "Fast & reliable language.");
     }
 }

@@ -5,15 +5,19 @@ Lightweight **hybrid** Rust MCP server and CLI web toolset built on `axum`, `tok
 ## Hybrid Architecture (7 Token-Frugal MCP Tools)
 
 ### Fast Path (`curl` — low RAM, < 0.5s, token-efficient)
-- **`web_search`** — DuckDuckGo Lite -> DuckDuckGo HTML (isolated per-request cookie jar) -> Bing fallback (ad filtering & Base64URL decoding).
-- **`fetch_url`** — Fetches `http`/`https` pages as clean **Markdown** or plain text, supports **`start_char` pagination** (`start_char` / `end_char` / `total_chars`), prioritizes main-content links over `<nav>`/`<header>`/`<footer>`, extracts `<form>` metadata, and **auto-renders JS/SPA pages** (`render_js: "auto" | "always" | "never"`) via headless Chrome/Edge when needed.
+- **`web_search`** — Multi-fallback chain: DuckDuckGo Lite → DuckDuckGo HTML (isolated per-request cookie jar) → Bing HTML → Bing RSS (clean XML direct URLs) → optional headless browser fallback if curl endpoints are blocked.
+- **`fetch_url`** — Fetches `http`/`https` pages as clean **Markdown**, plain text, or raw JSON/RSS/XML, supports **`start_char` pagination** (`start_char` / `end_char` / `total_chars`), prioritizes main-content links over `<nav>`/`<header>`/`<footer>`, extracts `<form>` metadata, and **auto-renders JS/SPA pages** (`render_js: "auto" | "always" | "never"`) via headless Chrome/Edge when needed.
 - **`fetch_many`** — Fetches up to 6 URLs concurrently in a single call.
 - **`http_request`** — Full HTTP client (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) with custom headers, raw/JSON body, redirect control, response header inspection, and optional cookie sessions.
 
 ### Browser Path (On-demand Headless Chrome / Edge via CDP)
-Built with a pure-Rust RFC 6455 WebSocket + localhost CDP client (`src/browser.rs`, no extra WebSocket crates):
-- **`browser_open`** — Navigates with full JavaScript/SPA execution and returns visible text plus up to 50 numbered interactive elements (`id`).
-- **`browser_act`** — Unified interactive action tool (`click`, `type`, `select`, `scroll`, `wait`, `back`, `forward`, `snapshot`, `network`, `close`) — captures XHR/Fetch/Document network traffic (`network`), auto-dismisses JS `alert()`/`confirm()` dialogs, and automatically follows newly opened `target="_blank"` tabs.
+Built with a pure-Rust RFC 6455 WebSocket + localhost CDP client (`src/browser.rs`, zero extra WebSocket crates):
+- **`browser_open`** — Navigates with full JavaScript/SPA execution (plus optional custom `headers` such as `Authorization`), and returns visible text plus up to 65 numbered interactive elements (`id`) including current input values and checkbox/radio states.
+- **`browser_act`** — Unified interactive action tool covering:
+  - **DOM & Input**: `click`, `type`, `select`, `hover`, `press_key` (`Enter`, `Escape`, `Tab`, `ArrowDown`, etc.), `scroll`, `wait`, `back`, `forward`, `snapshot`
+  - **Multi-Tab**: `tabs`, `new_tab`, `switch_tab`, `close_tab` (plus automatic following of `target="_blank"` tabs)
+  - **State & Export**: `cookies` (read including `HttpOnly`, set, delete, clear), `storage` (`localStorage` / `sessionStorage`), `screenshot` (viewport or `direction: "full"` PNG saved to file), `pdf` (saved to file)
+  - **Observability & Lifecycle**: `network` (XHR/Fetch/Document traffic), `console` (browser console & uncaught JS exceptions), `close` (with auto-dismissal of JS dialogs)
 - **`browser_eval`** — Evaluates JavaScript (including `Promise`s) in the active page.
 
 *(Legacy aliases `browser_click`, `browser_type`, and `browser_close` remain supported in `tools/call` for backward compatibility.)*
