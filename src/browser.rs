@@ -1877,25 +1877,27 @@ async fn launch_new_session() -> Result<BrowserSession, String> {
     std::fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("gagal membuat direktori profil browser: {e}"))?;
 
-    let child = Command::new(&exe)
-        .args([
-            "--headless=new",
-            &format!("--remote-debugging-port={port}"),
-            "--remote-allow-origins=*",
-            &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu",
-            "--disable-extensions",
-            "--disable-background-networking",
-            "--disable-sync",
-            "--mute-audio",
-            "--window-size=1280,800",
-            "about:blank",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "--headless=new",
+        &format!("--remote-debugging-port={port}"),
+        "--remote-allow-origins=*",
+        &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--mute-audio",
+        "--window-size=1280,800",
+        "about:blank",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    crate::web::apply_no_window(&mut cmd);
+    let child = cmd
         .spawn()
         .map_err(|e| {
             let _ = std::fs::remove_dir_all(&profile_dir);

@@ -70,10 +70,22 @@ struct Raw {
     final_url: String,
 }
 
+#[cfg(windows)]
+pub(crate) fn apply_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_no_window(_cmd: &mut Command) {}
+
 /// Jalankan curl.exe dan tunggu sampai selesai. Dipanggil hanya dari dalam spawn_blocking.
 fn curl(args: &[&str]) -> Result<Raw, String> {
-    let out = Command::new(CURL)
-        .args(args)
+    let mut cmd = Command::new(CURL);
+    cmd.args(args);
+    apply_no_window(&mut cmd);
+    let out = cmd
         .output()
         .map_err(|e| format!("gagal menjalankan {CURL}: {e}"))?;
     parse_curl_output(&out.stdout, &out.stderr, out.status.code())

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::{browser, web};
 
 const SERVER_NAME: &str = "anvil-web-tools";
-const SERVER_VERSION: &str = "0.4.0";
+const SERVER_VERSION: &str = "0.4.1";
 /// Versi protokol MCP yang didukung dan diiklankan server ini.
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"];
@@ -563,7 +563,7 @@ mod tests {
         .await;
         let init = init.unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2026-07-28");
-        assert_eq!(init["result"]["serverInfo"]["version"], "0.4.0");
+        assert_eq!(init["result"]["serverInfo"]["version"], "0.4.1");
 
         let (_, res) = handle_body(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#).await;
         assert_eq!(res.unwrap()["result"]["resources"], json!([]));
